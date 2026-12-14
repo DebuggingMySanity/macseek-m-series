@@ -1,0 +1,20 @@
+== prefill, chunk of 4096 tokens at depth 200000 (all 40 layers) ==
+component (min over rounds)                             base ms     new ms  speedup
+kv window + compressor + ring commit (40 layers)           1.82       1.85    0.98x
+indexer layer 2 (= 8, 14; dense, ~100K keys)             242.30     117.72    2.06x
+indexer layer 20 (dense ~200K keys + candidate blocks)     497.06     244.23    2.04x
+indexer layer 24 (= 28, 32, 36; candidate union)         149.74      50.28    2.98x
+indexer, all 8 index layers (3*L2 + L20 + 4*L24)        1822.91     798.50    2.28x
+sparse attention (40 layers)                            1433.76    1023.62    1.40x
+TOTAL attention side, one command buffer                3238.30    1800.08    1.80x
+tok/s attention-side: base 1265, new 2275
+== prefill, chunk of 2048 tokens at depth 200000 (all 40 layers) ==
+component (min over rounds)                             base ms     new ms  speedup
+kv window + compressor + ring commit (40 layers)           0.98       0.98    1.00x
+indexer layer 2 (= 8, 14; dense, ~100K keys)             118.40      58.12    2.04x
+indexer layer 20 (dense ~200K keys + candidate blocks)     242.07     121.54    1.99x
+indexer layer 24 (= 28, 32, 36; candidate union)          71.03      25.15    2.82x
+indexer, all 8 index layers (3*L2 + L20 + 4*L24)         881.40     396.48    2.22x
+sparse attention (40 layers)                             725.93     515.40    1.41x
+TOTAL attention side, one command buffer                1589.98     904.98    1.76x
+tok/s attention-side: base 1288, new 2263
