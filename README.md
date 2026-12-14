@@ -156,6 +156,13 @@ tests/        per-module tests + CPU references       bench/       microbenchmar
 tools/        quality gate, oracle, serve scripts     web/         chat UI
 ```
 
+## Legacy: the llama.cpp recipe
+
+Before the from-scratch engine, this repo (then called `deepseek-v4-flash-mac`) packaged a patched llama.cpp Metal
+runtime for the ISTA-DASLab GSQ-RCO IQ2_XXS quant, with setup scripts, RAM presets and a web console. It is kept,
+with its history, in [legacy/llama-cpp-recipe](legacy/llama-cpp-recipe/README.md). It is a separate way to run the
+model and shares no code with the engine.
+
 ## Correctness
 
 Three gates: every kernel has a CPU reference and a ctest; algorithm invariants (chunked prefill equals one-shot,
