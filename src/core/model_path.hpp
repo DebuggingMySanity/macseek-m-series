@@ -50,10 +50,10 @@ inline std::string default_model_split1() {
     return f.empty() ? std::string(e) + "/" + kModelSplit1 : f;
   }
   const std::string hub = hf_hub_dir();
-  // 1) AtomicChat 1214 GSQ-RCO snapshots
+  // 1) AtomicChat 1214 GSQ-RCO snapshots (HF hub cache, then ~/.omlx/models)
+  static const char* kSubs[] = {"IQ2_XXS-Engram-Q3_K", "IQ2_XS-Engram-Q2_K", "IQ2_XS", "Q2_K-Fast"};
   {
     const std::string snaps = hub + "/models--AtomicChat--DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/snapshots/";
-    static const char* kSubs[] = {"IQ2_XXS-Engram-Q3_K", "IQ2_XS-Engram-Q2_K", "IQ2_XS", "Q2_K-Fast"};
     if (DIR* dir = opendir(snaps.c_str())) {
       while (dirent* ent = readdir(dir)) {
         if (ent->d_name[0] == '.') continue;
@@ -63,6 +63,14 @@ inline std::string default_model_split1() {
         }
       }
       closedir(dir);
+    }
+    const char* home = getenv("HOME");
+    if (home && *home) {
+      const std::string omlx = std::string(home) + "/.omlx/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/";
+      for (const char* sub : kSubs) {
+        std::string f = find_split1_in_dir(omlx + sub);
+        if (!f.empty()) return f;
+      }
     }
   }
   // 2) Unsloth 1017 UD-IQ1_S (pinned snapshot first, then any snapshot)

@@ -48,8 +48,10 @@ struct Model::Impl {
   int maxn = 0;
   // activations
   Buffer h, x, sub, mixA, mixF, qa, qrn, q, kv, ckv, cgate, iq, iw, aout, aout16, otmp, oa, rlog, rids, rw;
+  Buffer pf_ws, dec_edeq, dec_ekv, dec_oa;
   Buffer embrows, erow, edeq, ekv, logits, amax_i, amax_v, topk_v, topk_i, topk_lse, moe_dec_scratch;
   Buffer moe_scr[2], route_dev[2];
+  bool moe_scr_owned[2] = {false, false};
   Buffer pids, pw;                   // (unused)
   Buffer plog;                       // decode: router logits of layers l+1..l+D applied to layer l's FFN input
   Buffer plog_n;
@@ -162,22 +164,45 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   auto A = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl); };
   P.h = A(n * 4 * 5120 * 4, "h"); P.x = A(n * 5120 * 4, "x"); P.sub = A(n * 5120 * 4, "sub");
   P.mixA = A(n * 24 * 4, "mixA"); P.mixF = A(n * 24 * 4, "mixF");
-  P.qa = A(n * 1280 * 4, "qa"); P.qrn = A(n * 1280 * 4, "qrn"); P.q = A(n * 32768 * 4, "q");
+  P.qa = A(n * 1280 * 4, "qa"); P.qrn = A(n * 1280 * 4, "qrn");
   P.kv = A(n * 512 * 4, "kv"); P.ckv = A(n * 512 * 4, "ckv"); P.cgate = A(n * 512 * 4, "cgate");
   P.iq = A(n * 4096 * 4, "iq"); P.iw = A(n * 32 * 4, "iw");
-  // MACSEEK_SCRATCH_ALIAS=1: aout16/otmp live inside q (q is dead once attention has run), and prefill computes each
-  // engram layer's kv just before that layer into one shared buffer: ~0.8 GB less scratch at 4096 -> bigger arena.
+  // MACSEEK_SCRATCH_ALIAS=1: unified 1 GiB prefill workspace (pf_ws = 2 x [n][32768] f32) shared across disjoint
+  // phases: engram (edeq+ekv inside q), attention (q+aout), wo_a/wo_b (aout16+otmp+oa inside q), and MoE prefill
+  // (moe_scr[0..1] across q+aout). Frees ~1.51 GiB for the expert arena; bit-identical.
   static const bool alias = env_int("MACSEEK_SCRATCH_ALIAS", 1) != 0;
-  P.aout = A(n * 32768 * 4, "aout");
-  if (alias) { P.aout16 = P.q.sub(0, n * 32768 * 2); P.otmp = P.q.sub(n * 32768 * 2, n * 8192 * 4); }
-  else { P.aout16 = A(n * 32768 * 2, "aout16"); P.otmp = A(n * 8192 * 4, "otmp"); }
+  static const bool lazy_on_init = env_int("MACSEEK_LAZY_EKV", 1) != 0;
+  const size_t q_bytes = n * 32768 * 4;
+  P.dec_edeq = A(2 * 6144 * 4, "dec_edeq");
+  P.dec_ekv = A(2 * 25600 * 4, "dec_ekv");
+  P.dec_oa = A(8192 * 4, "dec_oa");
+  if (alias) {
+    P.pf_ws = A(2 * q_bytes, "pf_ws");
+    P.q = P.pf_ws.sub(0, q_bytes);
+    P.aout = P.pf_ws.sub(q_bytes, q_bytes);
+    P.aout16 = P.q.sub(0, n * 32768 * 2);
+    P.otmp = P.q.sub(n * 32768 * 2, n * 8192 * 4);
+    P.oa = P.q.sub(n * 32768 * 2 + n * 8192 * 4, n * 8192 * 4);
+    if (lazy_on_init) {
+      P.edeq = P.q.sub(0, n * 6144 * 4);
+      P.ekv = P.q.sub(n * 6144 * 4, n * 25600 * 4);
+    } else {
+      P.edeq = A(n * 6144 * 4, "edeq");
+      P.ekv = A(2 * n * 25600 * 4, "ekv");
+    }
+  } else {
+    P.q = A(q_bytes, "q");
+    P.aout = A(q_bytes, "aout");
+    P.aout16 = A(n * 32768 * 2, "aout16"); P.otmp = A(n * 8192 * 4, "otmp");
+    P.oa = A(n * 8192 * 4, "oa");
+    P.edeq = A(n * 6144 * 4, "edeq"); P.ekv = A(2 * n * 25600 * 4, "ekv");
+  }
   const size_t emb_rb = (size_t)te_->row_bytes();
   const size_t eng_rb = (size_t)ef_->row_bytes();
-  P.oa = A(n * 8192 * 4, "oa"); P.rlog = A(n * 384 * 4, "rlog"); P.rids = A(n * 6 * 4, "rids"); P.rw = A(n * 6 * 4, "rw");
+  P.rlog = A(n * 384 * 4, "rlog"); P.rids = A(n * 6 * 4, "rids"); P.rw = A(n * 6 * 4, "rw");
   P.embrows = A(n * emb_rb + 16384, "embrows"); P.erow = A(2 * n * 24 * eng_rb + 16384, "erow");
   P.erow_b[0] = P.erow; P.erow_b[1] = A(2 * n * 24 * eng_rb + 16384, "erow2");
   P.dbg = A(80 * 5120 * 4 + 16384, "dbg"); P.dbg2 = A(3 * 8 * 32768 * 4 + 16384, "dbg2");
-  P.edeq = A(n * 6144 * 4, "edeq"); P.ekv = A(alias ? (n + 1) * 25600 * 4 : 2 * n * 25600 * 4, "ekv");
   // Allocate 1 logits row (517 KiB) at startup; grow on demand only if logits_all (macseek logits) is requested.
   // Saves 504 MiB for the expert arena in serve / gen / bench / snapshot.
   P.logits = A((size_t)cfg_.vocab * 4, "logits");
@@ -188,7 +213,13 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   P.moe_dec_scratch = A(q::moe_decode_scratch_bytes(), "moe_dec");
   const int total = (int)n * 6;
   for (int i = 0; i < 2; i++) {
-    P.moe_scr[i] = A(q::moe_prefill_scratch_bytes(std::min(total, 8192), (int)n, o.moe_group), "moe_pf");  // grows on demand
+    if (alias && q_bytes >= q::moe_prefill_scratch_bytes(std::min(total, 8192), (int)n, o.moe_group)) {
+      P.moe_scr[i] = P.pf_ws.sub((size_t)i * q_bytes, q_bytes);
+      P.moe_scr_owned[i] = false;
+    } else {
+      P.moe_scr[i] = A(q::moe_prefill_scratch_bytes(std::min(total, 8192), (int)n, o.moe_group), "moe_pf");
+      P.moe_scr_owned[i] = true;
+    }
     P.route_dev[i] = A((size_t)total * 4 * 3 + 4096, "route");
   }
 
@@ -197,7 +228,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
   const uint64_t planned = 1ull << 30;  // prefill transients + slack (logits_all is lazy, scratch aliasing is on)
   const uint64_t headroom = (uint64_t)(env_f("MACSEEK_HEADROOM_GB", 8.0) * 1073741824.0);
-  const uint64_t cap = (uint64_t)(env_f("MACSEEK_ARENA_CAP_GB", 46.0) * 1073741824.0);
+  const uint64_t cap = (uint64_t)(env_f("MACSEEK_ARENA_CAP_GB", 38.0) * 1073741824.0);
   // memory freed by a process that just exited takes a few seconds to show up: settle only if we are below cap
   MemStatus ms0 = mem_status();
   if (o.arena_gb <= 0 && ms0.available < planned + headroom + cap) {
@@ -383,9 +414,12 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   static const bool scr_alias = env_int("MACSEEK_SCRATCH_ALIAS", 1) != 0;
   static const bool lazy_on = env_int("MACSEEK_LAZY_EKV", 1) != 0;
   const bool lazy_ekv = scr_alias && lazy_on && n > 1;   // prefill: each engram layer's kv computed right before that layer
+  const Buffer edeq_use = dec ? P.dec_edeq : P.edeq;
+  const Buffer oa_use = dec ? P.dec_oa : P.oa;
   for (int s = 0; s < 2; s++)
-    ekv_l[s] = !scr_alias ? P.ekv.sub((size_t)s * P.maxn * 25600 * 4, (size_t)n * 25600 * 4)
-             : n == 1 ? P.ekv.sub((size_t)s * 25600 * 4, 25600 * 4) : P.ekv.sub(0, (size_t)n * 25600 * 4);
+    ekv_l[s] = dec ? P.dec_ekv.sub((size_t)s * 25600 * 4, 25600 * 4)
+             : lazy_ekv ? P.ekv.sub(0, (size_t)n * 25600 * 4)
+             : P.ekv.sub((size_t)s * P.maxn * 25600 * 4, (size_t)n * 25600 * 4);
   DecCtx dctx;
   if (use_dmod) {
     dctx.cfg = &cfg_; dctx.L = &P.L; dctx.pred_w = &P.pred_w; dctx.ast = &P.ast; dctx.asc = &P.asc; dctx.o = dopt_cached;
@@ -394,21 +428,26 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     B.h = h; B.h2 = P.h.sub(20480 * 4, 20480 * 4);   // decode uses row 0 of P.h; row 1 = ping-pong state
     B.x = P.x; B.sub = P.sub; B.mixA = P.mixA; B.mixF = P.mixF;
     B.qa = P.qa; B.qrn = P.qrn; B.q = P.q; B.kv = P.kv; B.ckv = P.ckv; B.cgate = P.cgate; B.iq = P.iq; B.iw = P.iw;
-    B.aout = P.aout; B.oa = P.oa; B.rids = P.rids; B.rw = P.rw; B.plog = P.plog;
-    B.ekv[0] = ekv_l[0]; B.ekv[1] = ekv_l[1]; B.moe_scratch = P.moe_dec_scratch; B.edeq = P.edeq;
+    B.aout = P.aout; B.oa = oa_use; B.rids = P.rids; B.rw = P.rw; B.plog = P.plog;
+    B.ekv[0] = ekv_l[0]; B.ekv[1] = ekv_l[1]; B.moe_scratch = P.moe_dec_scratch; B.edeq = edeq_use;
     if (dec_engram_overlap) dctx.hcur = 0;  // engram_kv deferred until right before layer 1 (overlapped with layer 0)
     else encode_dec_prologue(*e, dctx, P.erow.sub(0, 2 * 24 * eng_rb));
   } else
   for (int s = 0; s < 2 && !lazy_ekv; s++) {
     const int l = cfg_.engram_layers[s];
     arch::encode_engram_rows(*e, eng_type, P.erow.sub((size_t)s * n * 24 * eng_rb, (size_t)n * 24 * eng_rb),
-                             (uint32_t)eng_rb, P.edeq, n * 24);
+                             (uint32_t)eng_rb, edeq_use, n * 24);
     e->barrier();
-    linear(*e, P.L[l].engram_kv, P.edeq, ekv_l[s], n);
+    linear(*e, P.L[l].engram_kv, edeq_use, ekv_l[s], n);
     e->barrier();
   }
 
   static const int pf_prefetch_min = (int)env_int("MACSEEK_PF_PREFETCH", 1) ? (int)env_int("MACSEEK_PF_PREFETCH_MIN", 1024) : 1 << 30;
+  // Number of experts of layer l+1 to prefetch during layer l's final MoE group + layer l+1's attention.
+  // Issuing all 384 at the start of layer l thrashes unpinned slots against layer l's own groups (1214: 47% wasted!).
+  // Set MACSEEK_PF_LEAD=384 to restore the old start-of-layer full prefetch.
+  static const int pf_lead = (int)env_int("MACSEEK_PF_LEAD", 256);
+  static const bool pf_lead_early = env_int("MACSEEK_PF_LEAD_EARLY", 0) != 0;
   // Prefill waits for expert reads on the CPU: a GPU command buffer blocked on an I/O event for long trips the GPU
   // watchdog ("GPU Timeout Error"). MACSEEK_PF_GPU_WAIT=1 restores GPU-side waits. MACSEEK_CPU_WAIT_IO=1 also makes
   // decode wait on the CPU (profiling: GPU times are only valid for command buffers without event waits).
@@ -503,8 +542,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     if (o_.actq_out) { attn::encode_quant_sim(E, P.aout, (uint32_t)(n * 32768), 0); E.barrier(); }
     // wo_a (block-diagonal, 8 groups) then wo_b
     if (n <= mvn_max()) {
-      if (n == 1) q::encode_matvec(E, L.o_a.t, L.o_a.b, 8192, 4096, P.aout, P.oa, false, 8);
-      else q::encode_matvec_n(E, L.o_a.t, L.o_a.b, 8192, 4096, P.aout, P.oa, n, false, 8);
+      if (n == 1) q::encode_matvec(E, L.o_a.t, L.o_a.b, 8192, 4096, P.aout, oa_use, false, 8);
+      else q::encode_matvec_n(E, L.o_a.t, L.o_a.b, 8192, 4096, P.aout, oa_use, n, false, 8);
       E.barrier();
     } else {
       q::encode_f32_to_f16(E, P.aout, P.aout16, (size_t)n * 32768); E.barrier();
@@ -515,11 +554,11 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
                            P.otmp.sub((size_t)g * n * 1024 * 4, (size_t)n * 1024 * 4), n, false, 32768);
       E.barrier();
       uint32_t a4[4] = {(uint32_t)n, 8, 1024 / 4, 0};
-      e->set_pipeline("m_ungroup"); e->set_buffer(0, P.otmp); e->set_buffer(1, P.oa); e->set_bytes(2, a4, sizeof a4);
+      e->set_pipeline("m_ungroup"); e->set_buffer(0, P.otmp); e->set_buffer(1, oa_use); e->set_bytes(2, a4, sizeof a4);
       e->dispatch_threads(1024 / 4, n, 8, 64, 1, 1);
       E.barrier();
     }
-    linear(E, L.o_b, P.oa, P.sub, n); E.barrier();
+    linear(E, L.o_b, oa_use, P.sub, n); E.barrier();
     dbg_pt(E, l, 7, P.sub, 5120);
     // ---- hyper-connection boundary into the FFN ----
     {
@@ -785,11 +824,11 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   for (int l = 0; l < cfg_.n_layers; l++) {
     LayerW& L = P.L[l];
     Timer tenc;
-    // prefill: a big chunk routes to nearly every expert of a layer, so start streaming this layer's experts now (they
-    // load while attention runs) and the next layer's while this layer's MoE runs. MACSEEK_PF_PREFETCH=0 disables.
+    // prefill: start streaming layer 0's first `pf_lead` experts while layer 0 attention runs; later layers are
+    // prefetched right after layer l's last MoE group is ensured (below) so l+1 never evicts l's own experts.
     if (!dec && n >= pf_prefetch_min) {
-      if (l == 0) cache_->prefetch(0, all_ids.data(), 384);
-      if (!pf_pred && l + 1 < cfg_.n_layers) cache_->prefetch(l + 1, all_ids.data(), 384);
+      if (l == 0) cache_->prefetch(0, all_ids.data(), std::min(384, pf_lead));
+      if (!pf_pred && pf_lead_early && l + 1 < cfg_.n_layers) cache_->prefetch(l + 1, all_ids.data(), std::min(384, pf_lead));
     }
     static const bool dbg_pf = getenv("MACSEEK_DBG_PF") != nullptr;   // diagnostics: prefill per-layer row-0 checkpoints
     auto dbg_pf_copy = [&](int slot, Buffer src) {
@@ -888,6 +927,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       if (ngroups > 0) leases[0] = cache_->ensure(l, group_ids(0));
       for (int gi = 0; gi < ngroups; gi++) {
         if (gi + 1 < ngroups) leases[gi + 1] = cache_->ensure(l, group_ids(gi + 1));  // overlap I/O with this group
+        else if (!pf_pred && !pf_lead_early && pf_lead > 0 && n >= pf_prefetch_min && l + 1 < cfg_.n_layers)
+          cache_->prefetch(l + 1, all_ids.data(), std::min(384, pf_lead));  // overlap l+1 with l's last group + l+1 attn
         if (gi >= 2) { encs[gi - 2]->wait(); moe_gpu_ms += encs[gi - 2]->gpu_ms(); encs[gi - 2].reset(); }  // scratch reuse
         std::vector<int> gids = group_ids(gi);
         const int sb = gi & 1;
@@ -922,8 +963,9 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
           size_t need = q::moe_prefill_scratch_bytes(total, n, (int)gids.size());
           if (need > P.moe_scr[sb].size) {
             if (gi >= 1 && encs[gi - 1] && sb == ((gi - 1) & 1)) encs[gi - 1]->wait();
-            Device::get().release(P.moe_scr[sb]);
+            if (P.moe_scr_owned[sb]) Device::get().release(P.moe_scr[sb]);
             P.moe_scr[sb] = Device::get().alloc(need + (need >> 3), "moe_pf");
+            P.moe_scr_owned[sb] = true;
           }
         }
         q::MoePrefillArgs m;

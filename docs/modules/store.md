@@ -260,6 +260,15 @@ Prompt batch, 256 tokens = 12288 rows in one async request:
 - The F_NOCACHE fds still serve pages already in the unified page cache (e.g. after an mmap-based oracle run), so cold
   numbers need the mincore filter used by the benches.
 
+- **Production defaults (`from_env()`):** `MACSEEK_POLICY=lfu` (or `static` when `MACSEEK_ROUTING_STATS` is set),
+  `MACSEEK_PF_COLD=1`, `MACSEEK_CLASS_SLACK_PCT=9.0` (coalesces 1214's 8 quant combos into 3 balanced pools so 1-layer
+  classes never starve), `MACSEEK_PF_PIN_FREE_PER_LAYER=30` (`pin_resident_per_layer` scales unpinned slots by layers
+  per class), and `MACSEEK_PF_LEAD=256` (late next-layer prefill prefetch at the final MoE group, cutting wasted
+  prefetches −77% and prefill SSD I/O from 147 → 102 GB/chunk on 1214).
+- **Gotcha (measured):** queue-level `MTLResidencySet` over 32+ GiB of `newBufferWithBytesNoCopy` allocations adds
+  ~11 ms per compute-encoder boundary on macOS/Metal 4 (25× decode slowdown). It is gated off by default
+  (`MACSEEK_RESIDENCY_SET=0`).
+
 ## 9. Next ideas
 
 1. Feed real routing traces (from the oracle or engine) into `bench_experts_io sim` style replay to pick the policy

@@ -57,6 +57,14 @@ MvCfg auto_cfg(QType t, int rows, int cols) {
     c.nr = rows >= 1024 ? 4 : 1; c.ks = iters >= 8 ? 2 : 1; c.rsg = 2;
     return c;
   }
+  if (t == QType::Q5_K) {  // higher register pressure: fewer rows/sg keeps occupancy high (bench_qmatvec --sweep)
+    if (cols <= 1536 && rows >= 8192) { c.nr = 2; c.rsg = 2; c.ks = 1; return c; }
+    c.nr = 1;
+    if (rows >= 65536 || (cols <= 2560 && rows >= 4096)) { c.ks = 1; c.rsg = 4; return c; }
+    c.ks = iters >= 8 ? 4 : (iters >= 4 ? 2 : 1);
+    c.rsg = std::max(1, 4 / c.ks);
+    return c;
+  }
   c.nr = rows >= 8192 ? 4 : rows >= 2048 ? 2 : 1;
   c.ks = 1;
   while (c.ks < 32 && c.ks * 2 <= iters && (c.ks < 8 || (long)rows / c.nr * c.ks < 4096)) c.ks *= 2;

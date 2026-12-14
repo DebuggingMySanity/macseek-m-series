@@ -317,7 +317,7 @@ int main() {
   if (ms::Gguf::exists(mp)) {
     ms::Gguf g(mp);
     ms::ExpertLayout L = ms::ExpertLayout::from_gguf(g);
-    ms::ExpertCacheOptions o; o.arena_bytes = 1ull << 30; o.io_threads = 8;
+    ms::ExpertCacheOptions o; o.arena_bytes = 2ull << 30; o.io_threads = 8; o.class_slack_pct = 9.0;
     ms::ExpertCache c(L, o);
     printf("%s", c.describe().c_str());
     CHECK(c.classes().size() == 3, "real classes %zu", c.classes().size());
@@ -348,7 +348,6 @@ int main() {
     o.pf_cold = true;
     ms::ExpertCache c(S.L, o);
     CHECK(c.classes().size() == 1, "coalesced classes %zu", c.classes().size());
-    CHECK(c.arena_resident(), "arena residency set");
     for (int l = 0; l < NL; l++) {
       int ids[4] = {0, 1, 7, 15};
       auto le = c.ensure(l, ids, 4); le.wait();

@@ -81,18 +81,19 @@ int main() {
   if (ms::Gguf::exists(mp)) {
     ms::Gguf g(mp);
     const ms::TensorInfo& t = g.at("per_layer_token_embd.weight");
+    const uint32_t rrb = (uint32_t)t.row_bytes();
     for (int mode = 0; mode < 3; mode++) {
       ms::EngramOptions o; o.threads = 16; o.mode = (ms::EngramReadMode)mode; o.cache_bytes = 1 << 20;
       ms::EngramFetcher f(g, o);
-      CHECK(f.row_bytes() == 144 && f.n_rows() == 768022850ull, "real geometry");
+      CHECK(f.row_bytes() == rrb && f.n_rows() == 768022850ull, "real geometry");
       std::vector<uint64_t> rows = {0, 1, 768022849ull, 16000057ull, 123456789ull};
       for (int i = 0; i < 43; i++) rows.push_back(rng() % f.n_rows());
-      std::vector<uint8_t> out(rows.size() * 144), ref(144);
+      std::vector<uint8_t> out(rows.size() * rrb), ref(rrb);
       f.fetch_sync(rows.data(), rows.size(), out.data());
       bool ok = true;
       for (size_t i = 0; i < rows.size(); i++) {
-        ms::pread_full(g.fd(t.split), ref.data(), 144, t.offset + rows[i] * 144);
-        ok &= memcmp(ref.data(), &out[i * 144], 144) == 0;
+        ms::pread_full(g.fd(t.split), ref.data(), rrb, t.offset + rows[i] * rrb);
+        ok &= memcmp(ref.data(), &out[i * rrb], rrb) == 0;
       }
       CHECK(ok, "real rows mode %s", ms::engram_mode_name(o.mode));
     }

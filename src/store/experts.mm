@@ -165,10 +165,13 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
     uint64_t spl = o_.arena_bytes / per_layer_bytes;
     for (auto& c : classes_) c.n_slots = (int)std::min<uint64_t>(spl * c.layers.size(), (uint64_t)NE * c.layers.size());
   } else {
-    // floor of 16 slots per layer, then greedy by (count / bytes) over all (layer, expert)
+    // floor of max(16 slots/layer, 160 slots/class when model has >=160 experts) so double-buffered prefill
+    // (2 x moe_group=64) never starves a class, then greedy by (count / bytes) over all (layer, expert)
     uint64_t budget = o_.arena_bytes;
+    const uint64_t pf_floor = (NE >= 160 && budget / per_layer_bytes >= 20) ? 160 : 0;
     for (auto& c : classes_) {
-      c.n_slots = (int)std::min<uint64_t>(16 * c.layers.size(), budget / c.slot_bytes);
+      uint64_t floor = std::max<uint64_t>(16 * c.layers.size(), pf_floor);
+      c.n_slots = (int)std::min<uint64_t>(floor, std::min<uint64_t>((uint64_t)NE * c.layers.size(), budget / c.slot_bytes));
       budget -= (uint64_t)c.n_slots * c.slot_bytes;
     }
     std::vector<std::pair<double, uint32_t>> rank;
@@ -274,6 +277,8 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
     p_->pin_quota.assign(C, 0); p_->pin_count.assign(C, 0);
     for (int c = 0; c < C; c++) {
       int quota = (int)(o_.pin_fraction * classes_[c].n_slots);
+      // Leave enough unpinned slots for prefill double-buffering (2 x 64 = 128) if the class is large enough.
+      if (classes_[c].n_slots > 160) quota = std::min(quota, classes_[c].n_slots - 144);
       p_->pin_quota[c] = quota;
       std::vector<std::pair<double, uint32_t>> r;
       for (int l : classes_[c].layers) for (int e = 0; e < NE; e++) if (rstats[(size_t)l * NE + e] > 0) r.push_back({rstats[(size_t)l * NE + e], key(l, e)});

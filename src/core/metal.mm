@@ -44,12 +44,14 @@ Device::Device() : p(new Impl) {
   p->dev = MTLCreateSystemDefaultDevice();
   if (!p->dev) { fprintf(stderr, "macseek: no Metal device\n"); abort(); }
   p->q = [p->dev newCommandQueueWithMaxCommandBufferCount:64];
-  if (@available(macOS 15.0, *)) {
-    MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
-    rd.initialCapacity = 64;
-    NSError* rerr = nil;
-    p->res_set = [p->dev newResidencySetWithDescriptor:rd error:&rerr];
-    if (p->res_set) [p->q addResidencySet:p->res_set];
+  if (getenv("MACSEEK_RESIDENCY_SET") && atoi(getenv("MACSEEK_RESIDENCY_SET")) != 0) {
+    if (@available(macOS 15.0, *)) {
+      MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
+      rd.initialCapacity = 64;
+      NSError* rerr = nil;
+      p->res_set = [p->dev newResidencySetWithDescriptor:rd error:&rerr];
+      if (p->res_set) [p->q addResidencySet:p->res_set];
+    }
   }
   const char* path = getenv("MACSEEK_METALLIB");
 #ifdef MACSEEK_METALLIB

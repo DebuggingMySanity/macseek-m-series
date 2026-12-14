@@ -178,8 +178,8 @@ Quant kernels live in `src/kernels/quant.hpp` (namespace `ms::q`, full docs: `do
 7. Attention: indexer scoring (decode: split over positions; prefill: tiled q x k with causal mask), top-k (512 of up to
    200K; candidate-block select), sparse attention decode (64 heads x 512, rows = window ∪ selected, sink), sparse
    attention prefill (per query its own window + its own top-k).
-Supported qtypes: F32, F16, BF16, Q8_0, Q5_K, Q6_K, IQ1_S, IQ2_XXS, IQ4_NL (engram rows, CPU or GPU dequant).
-IQ1_S/IQ2_XXS need the iq1s_grid / iq2xxs_grid / ksigns tables: generate them from the published format description
+Supported qtypes: F32, F16, BF16, Q8_0, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, plus Q2_K / Q3_K / IQ4_NL (engram rows, GPU + CPU dequant) and Q5_K / Q6_K (`token_embd`).
+IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS need the iq1s_grid / iq2xxs_grid / iq2xs_grid / ksigns tables: generate them from the published format description
 (the grid values are data, not code — taking the table values is fine) and verify the CPU dequant against llama.cpp's
 `llama-quantize`-free path: `tools/oracle/dequant_check` (links libggml from Homebrew, test-only).
 
@@ -192,10 +192,11 @@ bit-exactly (enables the 1-minute loop: load 200K snapshot, decode 128, time a 2
 
 ## 5. Memory plan (64 GB)
 OS/apps headroom >= 8 GB (never swap: check `sysctl vm.swapusage` before/after every run). Resident dense weights
-~6.5 GB; token_embd stays mmap/pread (lookup only). Activations/scratch for prefill chunk <= 2 GB. State at 200K < 1 GB.
-Expert slot arena = remainder, target ~38-42 GB (~40% of all experts; 40 GiB = 141 slots/layer = 36.7%), sized at
-startup with `ms::recommend_arena_bytes(planned_other)` (available - 8 GiB headroom - what is still to be allocated).
-Engram row cache <= 1 GB.
+~5.5–6.2 GB (`5.46 GiB` on 1214 GSQ-RCO, `6.15 GiB` on 1017 UD-IQ1_S); `token_embd` stays pread-on-demand. Prefill
+activations/scratch share a unified 1 GiB aliased workspace (`pf_ws`, `MACSEEK_SCRATCH_ALIAS=1`), and `P.logits`
+allocates 1 row lazily (growing only for `macseek logits`), bringing pre-arena footprint to ~9.1 GiB. State at 200K
+< 1 GB. Expert slot arena = remainder, auto-capped at 38 GiB (`MACSEEK_ARENA_CAP_GB`) with `recommend_arena_bytes`.
+Engram row cache <= 0.5 GB.
 
 ## 6. Correctness gates
 - (A) kernels: every kernel has a CPU reference (tests/ref) and a ctest with abs/rel tolerances on random data and the

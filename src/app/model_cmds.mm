@@ -84,6 +84,8 @@ int cmd_snapshot(int argc, char** argv) {
   }
   std::string path = arg(argc, argv, "--save");
   if (!m.save_state(path)) { fprintf(stderr, "save failed\n"); return 1; }
+  std::string rpath = arg(argc, argv, "--save-routing");
+  if (!rpath.empty()) m.experts().write_routing_stats(rpath);
   fprintf(stderr, "snapshot: saved %s at pos %d (%.1f s)\n%s\n%s\n", path.c_str(), m.pos(), t.ms() / 1e3,
           m.prefill_profile().str().c_str(), m.stats_report().c_str());
   return 0;
@@ -153,6 +155,8 @@ int cmd_bench(int argc, char** argv) {
          p.io_stall_ms / std::max(1, p.tokens), es.hit_rate(),
          es.bytes_read / 1e9 / std::max(1, nd), np, np > 0 ? np / pf_s : 0.0, load_s, ms::swap_grew(m0, m1) ? "true" : "false", (unsigned long long)th, first.c_str(),
          (unsigned long long)es.prefetch_issued, (unsigned long long)es.prefetch_used, (unsigned long long)es.prefetch_wasted);
+  std::string rpath = arg(argc, argv, "--save-routing");
+  if (!rpath.empty()) m.experts().write_routing_stats(rpath);
   if (flag(argc, argv, "--stats")) fprintf(stderr, "%s\n", m.stats_report().c_str());
   return 0;
 }

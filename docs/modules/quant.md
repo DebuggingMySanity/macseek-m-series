@@ -48,9 +48,18 @@ void encode_moe_decode(Enc&, const MoeDecodeArgs&);
 void encode_moe_prefill(Enc&, const MoePrefillArgs&);
 ```
 
-Supported types: matvec / matvec_n / matmul: F32, F16, BF16, Q8_0, Q5_K, Q6_K, IQ1_S, IQ2_XXS. MoE: routed gate/up and
-down IQ1_S or IQ2_XXS (any combination), shared Q6_K or Q8_0. IQ4_NL / MXFP4: CPU reference only (engram rows are 144 B
-lookups; MXFP4 is only in the dspark draft).
+Supported types: matvec / matvec_n / matmul: F32, F16, BF16, Q8_0, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS. MoE: routed gate/up and
+down IQ1_S, IQ1_M, IQ2_XXS, or IQ2_XS (any combination), shared Q5_K, Q6_K, or Q8_0 (decoupled routed/shared decode
+kernels). Q2_K / Q3_K / IQ4_NL: CPU reference + GPU engram row dequant (`arch_engram.metal`); MXFP4: CPU reference only
+(dspark draft).
+
+### 1214 tuning notes (`Q5_K`, `IQ1_M`, `IQ2_XS`)
+- `QB_Q5K` uses 4-byte aligned `uint`/`half2` loads (176 B block is 16 B-aligned), precomputed `x`-sums in `load_x()`,
+  streaming register reuse, and occupancy-tuned `auto_cfg` (`nr=1..2`): on M5 Pro, `attn_q_b` hits 91.3% BW (104.8 us),
+  `output head` 97.7% BW (1.54 ms), `engram_kv` 98.9% BW (363 us).
+- `IQ1_M` uses aligned 32-bit scale-word loads and reuses `q_iq1s_gridh`; `IQ2_XS` adds `q_iq2xs_gridh` (8 KB TG copy
+  in MoE prefill; constant-cache `q_iq2_signh` in decode beats ALU sign masks by ~10%).
+- Pipelines persist across runs in an `MTLBinaryArchive` (`~/.cache/macseek/pipelines-*.metallib`, `MACSEEK_SHADER_CACHE=0` disables).
 
 Barriers: the encoder is concurrent (`MTLDispatchTypeConcurrent`). Functions insert the barriers they need internally
 (MoE between phases; `encode_matmul` around its shared X16 scratch; the n >= 512 pre-dequant path around its shared W16
