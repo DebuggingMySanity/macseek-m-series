@@ -79,10 +79,13 @@ struct ExpertCacheOptions {
                                     // path (~2 µs per 16 KiB page = ~1 ms per expert otherwise); env MACSEEK_ARENA_PREFAULT
   bool wire = false;                // mlock the arena at startup (implies prefault; never compressed/paged out);
                                     // env MACSEEK_ARENA_MLOCK=1. Recommended in production once sized by memguard
+  double class_slack_pct = 0.0;     // coalesce size classes within this % of slot bytes (0 = exact per-type classes;
+                                    // from_env default 9.0 collapses 1214's 8 fragmented classes into 3 balanced pools)
+  bool pf_cold = false;             // prefetches enter at the eviction end (from_env default true: MACSEEK_PF_COLD)
   std::shared_ptr<EvictionPolicy> custom_policy;   // overrides `policy` (Static pinning still uses stats_path)
   static ExpertCacheOptions from_env();   // MACSEEK_ARENA_GB, MACSEEK_IO_THREADS, MACSEEK_READ_CHUNK_KB,
-                                          // MACSEEK_IO_ALIGN, MACSEEK_POLICY=lru|lfu|static, MACSEEK_ROUTING_STATS,
-                                          // MACSEEK_RING_SLOTS
+                                          // MACSEEK_IO_ALIGN, MACSEEK_POLICY=lfu|lru|static, MACSEEK_ROUTING_STATS,
+                                          // MACSEEK_RING_SLOTS, MACSEEK_CLASS_SLACK_PCT, MACSEEK_PF_COLD
 };
 
 struct ExpertView {
@@ -177,6 +180,9 @@ class ExpertCache {
   // Scan-resistant multi-chunk prefill: pin resident (Ready, unpinned) experts, most-accessed first, leaving at least
   // keep_unpinned slots per class for streaming. Returns slots pinned. unpin_resident() releases them all.
   int pin_resident(int keep_unpinned);
+  // Same, scaled by layers in each class: leaves max(min_per_class, keep_per_layer * class.layers.size()) unpinned
+  // so small/1-layer classes still pin hot experts instead of pinning 0.
+  int pin_resident_per_layer(int keep_per_layer, int min_per_class = 32);
   void unpin_resident();
   bool contains(int layer, int expert) const;       // present (ready or loading)
   void drain();                                     // wait until no load is in flight
@@ -200,6 +206,7 @@ class ExpertCache {
   int n_pinned() const;
   uint64_t arena_bytes() const { return arena_bytes_; }
   std::vector<Buffer> buffers() const;              // all arena + ring MTLBuffers (residency set)
+  bool arena_resident() const { return resident_; } // true if queue-level MTLResidencySet holds arena buffers
   void* io_event() const;                           // id<MTLSharedEvent>
   const ExpertLayout& layout() const { return L_; }
   const ExpertCacheOptions& options() const { return o_; }
@@ -243,6 +250,7 @@ class ExpertCache {
   int inflight_ = 0;
   std::vector<std::shared_ptr<IoRequest>> to_submit_;   // built under mu_, submitted after unlock (one wake-up)
   uint64_t arena_bytes_ = 0;
+  bool resident_ = false;
   std::unique_ptr<Impl> p_;
   std::unique_ptr<IoPool> pool_;
 };

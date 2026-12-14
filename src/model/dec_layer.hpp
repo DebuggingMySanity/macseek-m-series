@@ -86,6 +86,8 @@ struct DecCtx {
   attn::State* ast = nullptr;
   const arch::Scratch* asc = nullptr;
   DecOptions o;
+  int engram_type = 20;            // ggml_type of per_layer_token_embd (20=IQ4_NL, 11=Q3_K, 10=Q2_K)
+  uint32_t engram_row_bytes = 144; // bytes per engram row (144=IQ4_NL, 110=Q3_K, 84=Q2_K)
   struct Bg { int chunks = 0, next = 0; } bg[2];   // engram_bg: chunk plan per engram layer (dec_bg_begin)
   int hcur = 0;            // which of B.h / B.h2 holds the current hyper-connection state (reset by the prologue)
 };
@@ -107,9 +109,11 @@ struct DecSync {
 void dec_bg_begin(DecCtx& c);
 void dec_bg_flush(Enc& e, DecCtx& c, int upto_engram);  // encode all remaining chunks of engram layers < upto
 
-// Token prologue after the embedding: engram rows (IQ4_NL, already in `erow`) -> edeq -> engram_kv for both engram
+// Token prologue after the embedding: engram rows (already in `erow`) -> edeq -> engram_kv for both engram
 // layers (or only the dequant when engram_bg is on: the matvecs are deferred into the layer stages).
 void encode_dec_prologue(Enc& e, DecCtx& c, const Buffer& erow);
+// Prepare engram rows -> edeq -> engram_kv for engram layer index s (0 or 1), used when engram fetch overlaps layer 0.
+void encode_dec_engram_prepare(Enc& e, DecCtx& c, const Buffer& erow, int s);
 // Attention side of layer l for the token at position pos (ends after the router; sub zeroed for the MoE).
 void encode_dec_attn_side(Enc& e, DecCtx& c, int l, int pos);
 // MoE of layer l, table variant: routed experts read from `table` ([6][3] device addresses, CPU-filled after rdy).

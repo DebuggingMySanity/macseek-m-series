@@ -53,7 +53,9 @@ Q_MV_INST(QB_Q8_0, "q8_0")
 Q_MV_INST(QB_Q5K, "q5_k")
 Q_MV_INST(QB_Q6K, "q6_k")
 Q_MV_INST(QB_IQ1S, "iq1_s")
+Q_MV_INST(QB_IQ1M, "iq1_m")
 Q_MV_INST(QB_IQ2XXS, "iq2_xxs")
+Q_MV_INST(QB_IQ2XS, "iq2_xs")
 
 // ---------------- decode matvec with the input RMSNorm fused into the x loads ----------------
 // y = W . (x * rsqrt(mean(x^2) + eps) * nw)   (decode q_a_norm -> attn_q_b / indexer q_b).
@@ -103,7 +105,8 @@ kernel void q_mv_rn(device const uchar* W [[buffer(0)]], device const float* x [
       float4 xr[Q::X4], wn[Q::X4];
       Q::load_x(x + ib * Q::QK, sub, xr);
       Q::load_x(nw + ib * Q::QK, sub, wn);
-      for (int k = 0; k < Q::X4; k++) xr[k] = xr[k] * rs * wn[k];
+      for (int k = 0; k < Q::EPL / 4; k++) xr[k] = xr[k] * rs * wn[k];
+      if constexpr (is_same<Q, QB_Q5K>::value) QB_Q5K::finish_x(xr);
       for (int r = 0; r < NR; r++) acc[r] += Q::dot(wr[r] + ib * Q::BB, sub, xr);
     }
     for (int r = 0; r < NR; r++) acc[r] = simd_sum(acc[r]);
@@ -215,4 +218,6 @@ Q_MVN_INST(QB_Q8_0, "q8_0")
 Q_MVN_INST(QB_Q5K, "q5_k")
 Q_MVN_INST(QB_Q6K, "q6_k")
 Q_MVN_INST(QB_IQ1S, "iq1_s")
+Q_MVN_INST(QB_IQ1M, "iq1_m")
 Q_MVN_INST(QB_IQ2XXS, "iq2_xxs")
+Q_MVN_INST(QB_IQ2XS, "iq2_xs")

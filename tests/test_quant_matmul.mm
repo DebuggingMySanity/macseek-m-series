@@ -19,6 +19,7 @@ int main() {
       {QType::Q6_K, 512, 5120, 64, false, "attn_kv"},     {QType::Q8_0, 2304, 5120, 33, false, "shexp gate"},
       {QType::Q6_K, 640, 8192, 40, false, "attn_out_b"},  {QType::IQ1_S, 2304, 5120, 50, false, "exp gate"},
       {QType::IQ2_XXS, 5120, 2304, 37, true, "exp down"}, {QType::IQ1_S, 300, 2304, 129, false, "odd rows"},
+      {QType::IQ1_M, 2304, 5120, 64, false, "iq1m gate"}, {QType::IQ2_XS, 5120, 2304, 48, true, "iq2xs down"},
       {QType::BF16, 512, 5120, 48, false, "compressor"},  {QType::F16, 256, 1280, 70, false, "f16"},
       {QType::F32, 384, 5120, 36, false, "router f32"},
   };

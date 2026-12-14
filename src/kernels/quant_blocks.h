@@ -108,14 +108,20 @@ struct QB_Q6K {
 };
 
 // ---------------- Q5_K: {half d, dmin; sc[12]; qh[32]; qs[128]} 176 B. 16 lanes; lane = (chunk j = sub>>2,
-// l0 = 8*(sub&3)): elements 64j + l0 + i (low nibble) and 64j + 32 + l0 + i (high nibble), i in 0..7 ----------------
+// l0 = 8*(sub&3)): elements 64j + l0 + i (low nibble) and 64j + 32 + l0 + i (high nibble), i in 0..7.
+// xr[4].xy precomputes sum(xr[0]+xr[1]) and sum(xr[2]+xr[3]) once per block across all NR rows. ----------------
 struct QB_Q5K {
-  static constexpr constant int QK = 256, BB = 176, LPB = 16, EPL = 16, X4 = 4;
+  static constexpr constant int QK = 256, BB = 176, LPB = 16, EPL = 16, X4 = 5;
   static inline ushort pos(ushort sub, ushort i) { return 64 * (sub >> 2) + 8 * (sub & 3) + (i >> 3) * 32 + (i & 7); }
+  static inline void finish_x(thread float4* xr) {
+    const float4 one = 1.f;
+    xr[4] = float4(metal::dot(xr[0] + xr[1], one), metal::dot(xr[2] + xr[3], one), 0.f, 0.f);
+  }
   static inline void load_x(device const float* xb, ushort sub, thread float4* xr) {
     device const float* p = xb + 64 * (sub >> 2) + 8 * (sub & 3);
     xr[0] = *(device const float4*)(p); xr[1] = *(device const float4*)(p + 4);
     xr[2] = *(device const float4*)(p + 32); xr[3] = *(device const float4*)(p + 36);
+    finish_x(xr);
   }
   static inline void quants(device const uchar* b, ushort sub, thread float4* q, thread float* sm) {
     const int j = sub >> 2, l0 = 8 * (sub & 3);
@@ -136,9 +142,16 @@ struct QB_Q5K {
   }
   static inline float dot(device const uchar* b, ushort sub, thread const float4* xr) {
     float4 q[4]; float sm[4]; quants(b, sub, q, sm);
-    const float4 one = 1.f;
-    return sm[0] * (metal::dot(q[0], xr[0]) + metal::dot(q[1], xr[1])) - sm[1] * metal::dot(xr[0] + xr[1], one) +
-           sm[2] * (metal::dot(q[2], xr[2]) + metal::dot(q[3], xr[3])) - sm[3] * metal::dot(xr[2] + xr[3], one);
+    return sm[0] * (metal::dot(q[0], xr[0]) + metal::dot(q[1], xr[1])) - sm[1] * xr[4].x +
+           sm[2] * (metal::dot(q[2], xr[2]) + metal::dot(q[3], xr[3])) - sm[3] * xr[4].y;
+  }
+  static inline float4 deq4(device const uchar* b, uint j) {
+    const uint c = j >> 6, hf = (j >> 5) & 1, l = j & 31;
+    const uint ql = q_ld32(b + 48 + 32 * c + l) >> (4 * hf);
+    const uint qh = q_ld32(b + 16 + l) >> (2 * c + hf);
+    float s, m;
+    q_scale_min_k4(int(2 * c + hf), b + 4, s, m);
+    return (q_ldh(b) * s) * q_u8x4((ql & 0x0F0F0F0Fu) | ((qh & 0x01010101u) << 4)) - (q_ldh(b + 2) * m);
   }
 };
 
@@ -219,11 +232,117 @@ struct QB_IQ2XXS_T {
       s += metal::dot(float4(as_type<half4>(e.xy)), xr[2 * g]) + metal::dot(float4(as_type<half4>(e.zw)), xr[2 * g + 1]);
     }
     return q_ldh(b) * (0.5f + float(a1 >> 28)) * 0.25f * s;
-  }  static inline float4 deq4(device const uchar* b, uint j) {
+  }
+  static inline float4 deq4(device const uchar* b, uint j) {
     const uint ib = j >> 5, gq = (j >> 3) & 3, hf = (j >> 2) & 1;
     const uint a1 = q_ld32(b + 6 + 8 * ib), idx = b[2 + 8 * ib + gq];
-    const uint2 e = ((constant uint2*)q_iq2xxs_gridh)[2 * idx + hf] ^ ((constant uint2*)q_iq2_signh)[2 * ((a1 >> (7 * gq)) & 127) + hf];
+    const uint s7 = (a1 >> (7 * gq)) & 127;
+    const uint sb = ((s7 | ((popcount(s7) & 1u) << 7)) >> (4 * hf)) & 15u;
+    const uint2 sm = uint2(((sb & 1u) << 15) | ((sb & 2u) << 30), ((sb & 4u) << 13) | ((sb & 8u) << 28));
+    const uint2 e = ((constant uint2*)q_iq2xxs_gridh)[2 * idx + hf] ^ sm;
     return (q_ldh(b) * (0.5f + float(a1 >> 28)) * 0.25f) * float4(as_type<half4>(e));
+  }
+};
+
+// ---------------- IQ1_M {qs[32]; qh[16]; u16 scales[4]} 56 B. 16 lanes -> 16 elements (one scale half) per lane ----
+struct QB_IQ1M {
+  static constexpr constant int QK = 256, BB = 56, LPB = 16, EPL = 16, X4 = 5;
+  static inline ushort pos(ushort sub, ushort i) { return 16 * sub + i; }
+  static inline void load_x(device const float* xb, ushort sub, thread float4* xr) {
+    device const float4* p = (device const float4*)(xb + 16 * sub);
+    xr[0] = p[0]; xr[1] = p[1]; xr[2] = p[2]; xr[3] = p[3];
+    const float4 one = 1.f;
+    xr[4] = float4(metal::dot(xr[0] + xr[1], one), metal::dot(xr[2] + xr[3], one), 0.f, 0.f);
+  }
+  static inline float block_d(device const uchar* b, uint sc01, uint sc23) {
+    const uint du = ((sc01 & 0x0000F000u) >> 12) | ((sc01 & 0xF0000000u) >> 24) |
+                    ((sc23 & 0x0000F000u) >>  4) | ((sc23 & 0xF0000000u) >> 16);
+    return float(as_type<half>(ushort(du)));
+  }
+  static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
+    const uint ib = sub >> 1, hf = sub & 1;
+    const uint sc01 = q_ld32(b + 48), sc23 = q_ld32(b + 52);
+    const float d = block_d(b, sc01, sc23);
+    const uint sw = (((ib < 4 ? sc01 : sc23) >> (16 * ((ib >> 1) & 1))) >> (6 * (ib & 1) + 3 * hf)) & 7u;
+    const float dl = d * float(2 * sw + 1);
+    const uint qs = q_ld16(b + 4 * ib + 2 * hf);
+    const uint qh = b[32 + 2 * ib + hf];
+    const uint4 e0 = q_tbl4(q_iq1s_gridh, (qs & 0xFFu) | ((qh & 7u) << 8));
+    const uint4 e1 = q_tbl4(q_iq1s_gridh, (qs >> 8) | (((qh >> 4) & 7u) << 8));
+    const float d0 = (qh & 0x08u) ? -0.125f : 0.125f;
+    const float d1 = (qh & 0x80u) ? -0.125f : 0.125f;
+    w[0] = dl * (float4(as_type<half4>(e0.xy)) + d0);
+    w[1] = dl * (float4(as_type<half4>(e0.zw)) + d0);
+    w[2] = dl * (float4(as_type<half4>(e1.xy)) + d1);
+    w[3] = dl * (float4(as_type<half4>(e1.zw)) + d1);
+  }
+  static inline float dot(device const uchar* b, ushort sub, thread const float4* xr) {
+    const uint ib = sub >> 1, hf = sub & 1;
+    const uint sc01 = q_ld32(b + 48), sc23 = q_ld32(b + 52);
+    const float d = block_d(b, sc01, sc23);
+    const uint sw = (((ib < 4 ? sc01 : sc23) >> (16 * ((ib >> 1) & 1))) >> (6 * (ib & 1) + 3 * hf)) & 7u;
+    const float dl = d * float(2 * sw + 1);
+    const uint qs = q_ld16(b + 4 * ib + 2 * hf);
+    const uint qh = b[32 + 2 * ib + hf];
+    const uint4 e0 = q_tbl4(q_iq1s_gridh, (qs & 0xFFu) | ((qh & 7u) << 8));
+    const uint4 e1 = q_tbl4(q_iq1s_gridh, (qs >> 8) | (((qh >> 4) & 7u) << 8));
+    const float d0 = (qh & 0x08u) ? -0.125f : 0.125f;
+    const float d1 = (qh & 0x80u) ? -0.125f : 0.125f;
+    const float s = metal::dot(float4(as_type<half4>(e0.xy)), xr[0]) + metal::dot(float4(as_type<half4>(e0.zw)), xr[1]) +
+                    metal::dot(float4(as_type<half4>(e1.xy)), xr[2]) + metal::dot(float4(as_type<half4>(e1.zw)), xr[3]) +
+                    d0 * xr[4].x + d1 * xr[4].y;
+    return dl * s;
+  }
+  static inline float4 deq4(device const uchar* b, uint j) {
+    const uint ib = j >> 5, gq = (j >> 3) & 3, hf = gq >> 1;
+    const uint sc01 = q_ld32(b + 48), sc23 = q_ld32(b + 52);
+    const float d = block_d(b, sc01, sc23);
+    const uint sw = (((ib < 4 ? sc01 : sc23) >> (16 * ((ib >> 1) & 1))) >> (6 * (ib & 1) + 3 * hf)) & 7u;
+    const float dl = d * float(2 * sw + 1);
+    const uint nib = (b[32 + 2 * ib + hf] >> (4 * (gq & 1))) & 0xFu;
+    const float delta = (nib & 8u) ? -0.125f : 0.125f;
+    const uint2 e = ((constant uint2*)q_iq1s_gridh)[2 * (b[4 * ib + gq] | ((nib & 7u) << 8)) + ((j >> 2) & 1)];
+    return dl * (float4(as_type<half4>(e)) + delta);
+  }
+};
+
+// ---------------- IQ2_XS {half d; u16 qs[32]; u8 scales[8]} 74 B. 16 lanes -> 16 elements (one scale nibble) ----
+struct QB_IQ2XS {
+  static constexpr constant int QK = 256, BB = 74, LPB = 16, EPL = 16, X4 = 4;
+  static inline ushort pos(ushort sub, ushort i) { return 16 * sub + i; }
+  static inline void load_x(device const float* xb, ushort sub, thread float4* xr) {
+    device const float4* p = (device const float4*)(xb + 16 * sub);
+    xr[0] = p[0]; xr[1] = p[1]; xr[2] = p[2]; xr[3] = p[3];
+  }
+  static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
+    const uint ib = sub >> 1, hf = sub & 1;
+    const float db = q_ldh(b) * (0.5f + float((b[66 + ib] >> (4 * hf)) & 0xFu)) * 0.25f;
+    const uint w01 = q_ld32(b + 2 + 8 * ib + 4 * hf);
+    const uint w0 = w01 & 0xFFFFu, w1 = w01 >> 16;
+    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_tbl4(q_iq2_signh, w0 >> 9);
+    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_tbl4(q_iq2_signh, w1 >> 9);
+    w[0] = db * float4(as_type<half4>(e0.xy)); w[1] = db * float4(as_type<half4>(e0.zw));
+    w[2] = db * float4(as_type<half4>(e1.xy)); w[3] = db * float4(as_type<half4>(e1.zw));
+  }
+  static inline float dot(device const uchar* b, ushort sub, thread const float4* xr) {
+    const uint ib = sub >> 1, hf = sub & 1;
+    const uint w01 = q_ld32(b + 2 + 8 * ib + 4 * hf);
+    const uint w0 = w01 & 0xFFFFu, w1 = w01 >> 16;
+    const uint4 e0 = q_tbl4(q_iq2xs_gridh, w0 & 511u) ^ q_tbl4(q_iq2_signh, w0 >> 9);
+    const uint4 e1 = q_tbl4(q_iq2xs_gridh, w1 & 511u) ^ q_tbl4(q_iq2_signh, w1 >> 9);
+    const float s = metal::dot(float4(as_type<half4>(e0.xy)), xr[0]) + metal::dot(float4(as_type<half4>(e0.zw)), xr[1]) +
+                    metal::dot(float4(as_type<half4>(e1.xy)), xr[2]) + metal::dot(float4(as_type<half4>(e1.zw)), xr[3]);
+    return q_ldh(b) * (0.5f + float((b[66 + ib] >> (4 * hf)) & 0xFu)) * 0.25f * s;
+  }
+  static inline float4 deq4(device const uchar* b, uint j) {
+    const uint ib = j >> 5, gq = (j >> 3) & 3, hf = (j >> 2) & 1;
+    const uint w = q_ld16(b + 2 + 8 * ib + 2 * gq);
+    const uint s7 = w >> 9;
+    const uint sb = ((s7 | ((popcount(s7) & 1u) << 7)) >> (4 * hf)) & 15u;
+    const uint2 sm = uint2(((sb & 1u) << 15) | ((sb & 2u) << 30), ((sb & 4u) << 13) | ((sb & 8u) << 28));
+    const uint2 e = ((constant uint2*)q_iq2xs_gridh)[2 * (w & 511u) + hf] ^ sm;
+    const float db = q_ldh(b) * (0.5f + float((b[66 + ib] >> (4 * (gq >> 1))) & 0xFu)) * 0.25f;
+    return db * float4(as_type<half4>(e));
   }
 };
 

@@ -7,6 +7,7 @@
 #include "kernels/arch.hpp"
 #include "ref/arch_ref.hpp"
 #include "ref/arch_testutil.hpp"
+#include "ref/dequant.hpp"
 
 using namespace ms;
 using arch_test::close;
@@ -122,6 +123,51 @@ int main() {
     printf("embed_q6k (%s rows 0..2 + synthetic)\n", real ? "real token_embd" : "synthetic");
     ok &= bitexact("h (4 copies)", (float*)bh.cpu(), ref.data(), ref.size());
     ok &= bitexact("x (1 copy)", (float*)b1.cpu(), ref1.data(), ref1.size());
+  }
+
+  // ---- Q3_K and Q2_K engram rows ----
+  for (auto [gt, stride, label] : std::vector<std::tuple<ms::q::QType, uint32_t, const char*>>{
+           {ms::q::QType::Q3_K, 110u, "q3k_rows (exact 110 B)"},
+           {ms::q::QType::Q3_K, 128u, "q3k_rows (strided 128 B)"},
+           {ms::q::QType::Q2_K, 84u, "q2k_rows (exact 84 B)"},
+       }) {
+    const int n_rows = 24 * 4;
+    const size_t rb = ms::q::block_bytes(gt);
+    std::vector<uint8_t> raw(n_rows * stride, 0);
+    for (int i = 0; i < n_rows; i++) {
+      auto blk = ref::random_blocks(gt, 256, 700 + i + (int)gt * 17);
+      memcpy(&raw[i * stride], blk.data(), rb);
+    }
+    Buffer bs = up(raw.data(), raw.size()), bd = d.alloc(n_rows * 256 * 4);
+    { Enc e; arch::encode_engram_rows(e, (int)gt, bs, stride, bd, n_rows); e.wait(); }
+    std::vector<float> rf(n_rows * 256);
+    for (int i = 0; i < n_rows; i++) ref::dequant_row(gt, &raw[i * stride], &rf[i * 256], 256);
+    ok &= bitexact(label, (float*)bd.cpu(), rf.data(), rf.size());
+  }
+
+  // ---- Q5_K embedding rows -> 4 hc copies and 1 copy ----
+  {
+    const int n = 5;
+    const uint32_t stride = 3520;  // 20 * 176 B
+    std::vector<uint8_t> raw(n * stride);
+    for (int i = 0; i < n; i++) {
+      auto row = ref::random_blocks(ms::q::QType::Q5_K, 5120, 900 + i);
+      memcpy(&raw[i * stride], row.data(), stride);
+    }
+    Buffer bs = up(raw.data(), raw.size()), bh = d.alloc(n * 20480 * 4), b1 = d.alloc(n * 5120 * 4);
+    {
+      Enc e;
+      arch::encode_embed(e, (int)ms::q::QType::Q5_K, bs, stride, bh, n, 4);
+      arch::encode_embed(e, (int)ms::q::QType::Q5_K, bs, stride, b1, n, 1);
+      e.wait();
+    }
+    std::vector<float> rf(n * 20480), rf1(n * 5120);
+    for (int i = 0; i < n; i++) {
+      ref::dequant_row(ms::q::QType::Q5_K, &raw[i * stride], &rf1[i * 5120], 5120);
+      for (int j = 0; j < 4; j++) memcpy(&rf[i * 20480 + j * 5120], &rf1[i * 5120], 5120 * 4);
+    }
+    ok &= bitexact("embed_q5k h (4 copies)", (float*)bh.cpu(), rf.data(), rf.size());
+    ok &= bitexact("embed_q5k x (1 copy)", (float*)b1.cpu(), rf1.data(), rf1.size());
   }
   printf(ok ? "test_arch_engram: ALL OK\n" : "test_arch_engram: FAILED\n");
   return ok ? 0 : 1;

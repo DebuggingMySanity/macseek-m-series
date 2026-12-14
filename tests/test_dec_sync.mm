@@ -42,7 +42,8 @@ static void test_split() {
   const int D = mq::kExpertDim, I = mq::kExpertInter;
   struct Case { QType gu, down, sh; };
   const Case cases[] = {{QType::IQ1_S, QType::IQ1_S, QType::Q6_K}, {QType::IQ1_S, QType::IQ2_XXS, QType::Q8_0},
-                        {QType::IQ2_XXS, QType::IQ2_XXS, QType::Q6_K}};
+                        {QType::IQ2_XXS, QType::IQ2_XXS, QType::Q6_K}, {QType::IQ1_M, QType::IQ1_M, QType::Q5_K},
+                        {QType::IQ2_XS, QType::IQ2_XXS, QType::Q5_K}};
   auto& dev = Device::get();
   id<MTLDevice> mdev = (__bridge id<MTLDevice>)dev.device();
   id<MTLSharedEvent> rdy = [mdev newSharedEvent], go = [mdev newSharedEvent];

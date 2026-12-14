@@ -251,24 +251,53 @@ void encode_engram_gate(Enc& e, Buffer h, Buffer kv, Buffer w, int n, const Scra
   e.dispatch_groups(n, 1, 1, 1024);
 }
 
-void encode_iq4nl_rows(Enc& e, Buffer src, uint32_t row_stride, Buffer dst, int n_rows) {
-  ARCH_PSO(p, "arch_iq4nl_rows");
+void encode_engram_rows(Enc& e, int gtype, Buffer src, uint32_t row_stride, Buffer dst, int n_rows) {
+  ARCH_PSO(p_iq4, "arch_iq4nl_rows");
+  ARCH_PSO(p_q3k, "arch_q3k_rows");
+  ARCH_PSO(p_q2k, "arch_q2k_rows");
   uint32_t v[2] = {(uint32_t)n_rows, row_stride};
-  e.set_pipeline(p);
-  e.set_buffer(0, src);
-  e.set_buffer(1, dst);
-  e.set_bytes(2, v, sizeof(v));
-  e.dispatch_threads(n_rows * 128, 1, 1, 128);
+  if (gtype == 20) {  // IQ4_NL
+    e.set_pipeline(p_iq4);
+    e.set_buffer(0, src); e.set_buffer(1, dst); e.set_bytes(2, v, sizeof(v));
+    e.dispatch_threads(n_rows * 128, 1, 1, 128);
+  } else if (gtype == 11) {  // Q3_K
+    e.set_pipeline(p_q3k);
+    e.set_buffer(0, src); e.set_buffer(1, dst); e.set_bytes(2, v, sizeof(v));
+    e.dispatch_threads(n_rows * 256, 1, 1, 256);
+  } else if (gtype == 10) {  // Q2_K
+    e.set_pipeline(p_q2k);
+    e.set_buffer(0, src); e.set_buffer(1, dst); e.set_bytes(2, v, sizeof(v));
+    e.dispatch_threads(n_rows * 256, 1, 1, 256);
+  } else {
+    fprintf(stderr, "arch: unsupported engram row type %d\n", gtype);
+    abort();
+  }
+}
+
+void encode_iq4nl_rows(Enc& e, Buffer src, uint32_t row_stride, Buffer dst, int n_rows) {
+  encode_engram_rows(e, 20, src, row_stride, dst, n_rows);
+}
+
+void encode_embed(Enc& e, int gtype, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies) {
+  ARCH_PSO(p_q6k, "arch_embed_q6k");
+  ARCH_PSO(p_q5k, "arch_embed_q5k");
+  EmbedParams P{(uint32_t)n, row_stride, (uint32_t)copies, (uint32_t)kDim};
+  if (gtype == 14) {  // Q6_K
+    e.set_pipeline(p_q6k);
+    e.set_buffer(0, rows); e.set_buffer(1, h); e.set_value(2, P);
+    e.dispatch_threads(n * (kDim / 256) * 64, 1, 1, 256);
+  } else if (gtype == 13) {  // Q5_K
+    e.set_pipeline(p_q5k);
+    e.set_buffer(0, rows); e.set_buffer(1, h); e.set_value(2, P);
+    e.dispatch_threads(n * kDim, 1, 1, 256);
+  } else {
+    fprintf(stderr, "arch: unsupported token_embd type %d\n", gtype);
+    abort();
+  }
 }
 
 void encode_embed_q6k(Enc& e, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies) {
-  ARCH_PSO(p, "arch_embed_q6k");
-  EmbedParams P{(uint32_t)n, row_stride, (uint32_t)copies, (uint32_t)kDim};
-  e.set_pipeline(p);
-  e.set_buffer(0, rows);
-  e.set_buffer(1, h);
-  e.set_value(2, P);
-  e.dispatch_threads(n * (kDim / 256) * 64, 1, 1, 256);
+  encode_embed(e, 14, rows, row_stride, h, n, copies);
 }
 
 void encode_argmax(Enc& e, Buffer logits, int rows, int V, Buffer out_idx, Buffer out_val, const Scratch& s,

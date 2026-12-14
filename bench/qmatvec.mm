@@ -35,7 +35,9 @@ static int bench_moe(double bw, int reps) {
   auto& d = Device::get();
   struct Combo { QType gu, dn, sh; };
   const Combo combos[] = {{QType::IQ1_S, QType::IQ1_S, QType::Q6_K}, {QType::IQ1_S, QType::IQ2_XXS, QType::Q8_0},
-                          {QType::IQ1_S, QType::IQ2_XXS, QType::Q6_K}, {QType::IQ2_XXS, QType::IQ2_XXS, QType::Q6_K}};
+                          {QType::IQ1_S, QType::IQ2_XXS, QType::Q6_K}, {QType::IQ2_XXS, QType::IQ2_XXS, QType::Q6_K},
+                          {QType::IQ1_M, QType::IQ1_M, QType::Q5_K}, {QType::IQ2_XXS, QType::IQ1_M, QType::Q5_K},
+                          {QType::IQ2_XS, QType::IQ1_M, QType::Q5_K}, {QType::IQ2_XS, QType::IQ2_XS, QType::Q5_K}};
   const int D = q::kExpertDim, I = q::kExpertInter;
   printf("MoE decode (6 routed + shared, 2 dispatches + barrier)\n");
   printf("%-8s %-8s %-6s %9s %8s %7s  %s\n", "gate/up", "down", "shared", "MB", "us", "GB/s", "%BW");
@@ -97,10 +99,14 @@ int main(int argc, char** argv) {
       {QType::Q6_K, 512, 5120, 1, "attn_kv"},        {QType::Q6_K, 8192, 4096, 8, "attn_output_a"},
       {QType::Q6_K, 5120, 8192, 1, "attn_output_b"}, {QType::Q5_K, 5120, 8192, 1, "attn_output_b"},
       {QType::IQ1_S, 2304, 5120, 1, "exp gate/up"},  {QType::IQ1_S, 5120, 2304, 1, "exp down"},
+      {QType::IQ1_M, 2304, 5120, 1, "exp gate/up"},  {QType::IQ1_M, 5120, 2304, 1, "exp down"},
       {QType::IQ2_XXS, 2304, 5120, 1, "exp gate/up"}, {QType::IQ2_XXS, 5120, 2304, 1, "exp down"},
+      {QType::IQ2_XS, 2304, 5120, 1, "exp gate/up"}, {QType::IQ2_XS, 5120, 2304, 1, "exp down"},
+      {QType::Q5_K, 2304, 5120, 1, "shexp gate/up"}, {QType::Q5_K, 5120, 2304, 1, "shexp down"},
       {QType::Q6_K, 2304, 5120, 1, "shexp gate/up"}, {QType::Q6_K, 5120, 2304, 1, "shexp down"},
       {QType::Q8_0, 2304, 5120, 1, "shexp gate/up"}, {QType::Q8_0, 5120, 2304, 1, "shexp down"},
-      {QType::Q6_K, 129280, 5120, 1, "output head"}, {QType::Q6_K, 25600, 6144, 1, "engram_kv"},
+      {QType::Q5_K, 129280, 5120, 1, "output head"}, {QType::Q6_K, 129280, 5120, 1, "output head"},
+      {QType::Q5_K, 25600, 6144, 1, "engram_kv"},    {QType::Q6_K, 25600, 6144, 1, "engram_kv"},
       {QType::F32, 384, 5120, 1, "router"},          {QType::F32, 24, 20480, 1, "hc_fn"},
       {QType::BF16, 512, 5120, 1, "compressor_kv"},  {QType::BF16, 4096, 1280, 1, "indexer q_b"},
       {QType::F16, 5120, 5120, 1, "f16 synthetic"},

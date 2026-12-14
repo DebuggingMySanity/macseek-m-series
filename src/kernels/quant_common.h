@@ -6,8 +6,19 @@
 // half-valued tables (16-byte aligned so one entry = one uint4 load)
 constant uint q_iq1s_gridh[8192] __attribute__((aligned(16))) = {Q_IQ1S_GRID_HALF_VALUES};
 constant uint q_iq2xxs_gridh[1024] __attribute__((aligned(16))) = {Q_IQ2XXS_GRID_HALF_VALUES};
+constant uint q_iq2xs_gridh[2048] __attribute__((aligned(16))) = {Q_IQ2XS_GRID_HALF_VALUES};
 constant uint q_iq2_signh[512] __attribute__((aligned(16))) = {Q_IQ2_SIGNH_VALUES};
 static inline uint4 q_tbl4(constant uint* t, uint i) { return ((constant uint4*)t)[i]; }
+
+// 7-bit IQ2 sign index + parity -> 8 half sign-bit masks (4 x uint32), computed in registers (beats table lookup)
+static inline uint4 q_iq2_sign_mask4(uint s7) {
+  const uint b = s7 | ((popcount(s7) & 1u) << 7);
+  return uint4(
+      ((b & 0x01u) << 15) | ((b & 0x02u) << 30),
+      ((b & 0x04u) << 13) | ((b & 0x08u) << 28),
+      ((b & 0x10u) << 11) | ((b & 0x20u) << 26),
+      ((b & 0x40u) <<  9) | ((b & 0x80u) << 24));
+}
 
 // ---- unaligned-safe loads: GGUF blocks are only 2-byte aligned (34/50/66/176/210-byte blocks) ----
 static inline uint q_ld32(device const uchar* p) {

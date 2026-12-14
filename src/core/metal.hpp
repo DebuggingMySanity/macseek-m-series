@@ -29,6 +29,10 @@ class Device {
   void*  queue();                             // id<MTLCommandQueue>
   size_t max_buffer_length() const;
   size_t recommended_working_set() const;
+  // Persistent queue-level residency (MTLResidencySet on macOS 15+): avoids per-encoder useResource calls.
+  bool   add_resident(const std::vector<Buffer>& bufs);
+  void   remove_resident(const std::vector<Buffer>& bufs);
+  void   flush_shader_cache();                // persist any newly compiled pipelines to MTLBinaryArchive
  private:
   Device();
   struct Impl; Impl* p;

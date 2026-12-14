@@ -24,6 +24,10 @@ int main() {
       {QType::IQ1_S, QType::IQ2_XXS, QType::Q8_0, 6, true, 1.f},
       {QType::IQ1_S, QType::IQ2_XXS, QType::Q6_K, 6, true, 1.f},
       {QType::IQ2_XXS, QType::IQ2_XXS, QType::Q6_K, 6, true, 1.f},
+      {QType::IQ1_M, QType::IQ1_M, QType::Q5_K, 6, true, 1.f},
+      {QType::IQ2_XXS, QType::IQ1_M, QType::Q5_K, 6, true, 1.f},
+      {QType::IQ2_XS, QType::IQ2_XS, QType::Q5_K, 6, true, 1.f},
+      {QType::IQ2_XS, QType::IQ2_XXS, QType::Q5_K, 6, true, 1.f},
       {QType::IQ2_XXS, QType::IQ2_XXS, QType::Q8_0, 3, false, 1.f},
       {QType::IQ1_S, QType::IQ1_S, QType::Q6_K, 0, true, 1.f},
       {QType::IQ1_S, QType::IQ1_S, QType::Q6_K, 6, true, 40.f},  // drives gate/up past the +-10 clamps

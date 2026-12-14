@@ -341,6 +341,28 @@ int main() {
     printf("real-model part skipped (no model)\n");
   }
 
+  printf("-- T11 (class coalescing + pin_resident_per_layer)\n");
+  {
+    auto o = small_opts(plb, 16);
+    o.class_slack_pct = 15.0;  // LEN_A/LEN_B differ by ~10%, coalesces 2 classes -> 1 mixed class
+    o.pf_cold = true;
+    ms::ExpertCache c(S.L, o);
+    CHECK(c.classes().size() == 1, "coalesced classes %zu", c.classes().size());
+    CHECK(c.arena_resident(), "arena residency set");
+    for (int l = 0; l < NL; l++) {
+      int ids[4] = {0, 1, 7, 15};
+      auto le = c.ensure(l, ids, 4); le.wait();
+      for (int i = 0; i < 4; i++) {
+        CHECK(check_view(S.L, l, ids[i], le.views[i]), "coalesced L%d e%d", l, ids[i]);
+        CHECK(le.views[i].type[2] == S.L.layers[l].mat[2].type, "coalesced type L%d", l);
+      }
+    }
+    int pinned = c.pin_resident_per_layer(4, 8);
+    CHECK(pinned > 0 && c.n_pinned() == pinned, "pin_resident_per_layer %d", pinned);
+    c.unpin_resident();
+    CHECK(c.n_pinned() == 0, "unpin_resident");
+  }
+
   unlink(S.path.c_str());
   printf("test_store_experts: %s\n", fails ? "FAILED" : "OK");
   return fails ? 1 : 0;

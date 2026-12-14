@@ -442,9 +442,9 @@ int effort_budget(const Value& e) {
   if (e.is_null()) return 75;
   if (e.is_string()) {
     const std::string& s = e.str();
-    if (s == "low") return 50;
-    if (s == "medium") return 62;
-    if (s == "high") return 75;
+    if (s == "none") return 75;
+    if (s == "minimal" || s == "low") return 50;
+    if (s == "medium" || s == "high" || s == "xhigh") return 75;
     if (s == "max") return 100;
     return -1;
   }
@@ -509,10 +509,11 @@ bool format_request(const Value& body, std::string& out, std::string* err, Optio
   const Value& tm = get("thinking_mode");
   const Value& et = get("enable_thinking");
   const Value& th = get("thinking");
+  opt.reasoning_effort = get("reasoning_effort");
   if (tm.is_string()) opt.thinking_mode = tm.str();
   else if (et.is_bool()) opt.thinking_mode = et.as_bool() ? "thinking" : "chat";
   else if (th.is_bool()) opt.thinking_mode = th.as_bool() ? "thinking" : "chat";
-  opt.reasoning_effort = get("reasoning_effort");
+  else if (opt.reasoning_effort.is_string() && opt.reasoning_effort.str() == "none") opt.thinking_mode = "chat";
   if (get("drop_thinking").is_bool()) opt.drop_thinking = get("drop_thinking").as_bool();
   if (get("add_generation_prompt").is_bool()) opt.add_generation_prompt = get("add_generation_prompt").as_bool();
   if (resolved) *resolved = opt;

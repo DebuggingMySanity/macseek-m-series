@@ -10,6 +10,7 @@ namespace ref {
 
 static const uint64_t kIQ1S[2048] = {Q_IQ1S_GRID_VALUES};
 static const uint64_t kIQ2XXS[256] = {Q_IQ2XXS_GRID_VALUES};
+static const uint64_t kIQ2XS[512] = {Q_IQ2XS_GRID_VALUES};
 static const uint8_t kSigns[128] = {Q_KSIGNS_IQ2XS_VALUES};
 static const int8_t kIQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 static const int8_t kFP4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
@@ -41,6 +42,51 @@ void dequant_row(QType t, const void* srcv, float* y, int64_t n) {
       for (int64_t b = 0; b < n / 32; b++, s += 34) {
         const float d = fp16_to_f32(rd16(s));
         for (int j = 0; j < 32; j++) *y++ = (int8_t)s[2 + j] * d;
+      }
+      return;
+    case QType::Q2_K:
+      for (int64_t b = 0; b < n / 256; b++, s += 84) {
+        const uint8_t* sc = s;
+        const uint8_t* q = s + 16;
+        const float d = fp16_to_f32(rd16(s + 80)), mn = fp16_to_f32(rd16(s + 82));
+        int is = 0;
+        for (int n0 = 0; n0 < 256; n0 += 128, q += 32) {
+          int shift = 0;
+          for (int j = 0; j < 4; j++, shift += 2) {
+            uint8_t sb = sc[is++];
+            float dl = d * (sb & 0xF), ml = mn * (sb >> 4);
+            for (int l = 0; l < 16; l++) *y++ = dl * (int8_t)((q[l] >> shift) & 3) - ml;
+            sb = sc[is++];
+            dl = d * (sb & 0xF); ml = mn * (sb >> 4);
+            for (int l = 0; l < 16; l++) *y++ = dl * (int8_t)((q[l + 16] >> shift) & 3) - ml;
+          }
+        }
+      }
+      return;
+    case QType::Q3_K:
+      for (int64_t b = 0; b < n / 256; b++, s += 110) {
+        const uint8_t* hm = s;
+        const uint8_t* q = s + 32;
+        const float d_all = fp16_to_f32(rd16(s + 108));
+        uint32_t aux[4];
+        const uint32_t km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
+        uint32_t a0 = rd32(s + 96), a1 = rd32(s + 100), tmp = rd32(s + 104);
+        aux[0] = (a0 & km2) | (((tmp >> 0) & km1) << 4);
+        aux[1] = (a1 & km2) | (((tmp >> 2) & km1) << 4);
+        aux[2] = ((a0 >> 4) & km2) | (((tmp >> 4) & km1) << 4);
+        aux[3] = ((a1 >> 4) & km2) | (((tmp >> 6) & km1) << 4);
+        const int8_t* sc = (const int8_t*)aux;
+        uint8_t m = 1;
+        int is = 0;
+        for (int n0 = 0; n0 < 256; n0 += 128, q += 32) {
+          int shift = 0;
+          for (int j = 0; j < 4; j++, shift += 2, m <<= 1) {
+            float dl = d_all * (sc[is++] - 32);
+            for (int l = 0; l < 16; l++) *y++ = dl * ((int8_t)((q[l] >> shift) & 3) - (hm[l] & m ? 0 : 4));
+            dl = d_all * (sc[is++] - 32);
+            for (int l = 0; l < 16; l++) *y++ = dl * ((int8_t)((q[l + 16] >> shift) & 3) - (hm[l + 16] & m ? 0 : 4));
+          }
+        }
       }
       return;
     case QType::Q5_K:
@@ -85,6 +131,47 @@ void dequant_row(QType t, const void* srcv, float* y, int64_t n) {
           for (int l = 0; l < 4; l++, y += 8) {
             const int8_t* g = (const int8_t*)&kIQ1S[qs[l] | (((qh >> 3 * l) & 7) << 8)];
             for (int j = 0; j < 8; j++) y[j] = dl * (g[j] + delta);
+          }
+        }
+      }
+      return;
+    case QType::IQ1_M:
+      for (int64_t b = 0; b < n / 256; b++, s += 56) {
+        const uint8_t* qs = s;
+        const uint8_t* qh = s + 32;
+        const uint16_t sc0 = rd16(s + 48), sc1 = rd16(s + 50), sc2 = rd16(s + 52), sc3 = rd16(s + 54);
+        const uint16_t sc[4] = {sc0, sc1, sc2, sc3};
+        const uint16_t du = (uint16_t)(((sc0 & 0xF000) >> 12) | ((sc1 & 0xF000) >> 8) | ((sc2 & 0xF000) >> 4) | (sc3 & 0xF000));
+        const float d = fp16_to_f32(du);
+        for (int ib = 0; ib < 8; ib++, qs += 4, qh += 2) {
+          const uint16_t sw = sc[ib >> 1];
+          const int sh = 6 * (ib & 1);
+          const float dl1 = d * (2 * ((sw >> sh) & 7) + 1);
+          const float dl2 = d * (2 * ((sw >> (sh + 3)) & 7) + 1);
+          for (int l = 0; l < 4; l++, y += 8) {
+            const uint8_t nib = (qh[l >> 1] >> (4 * (l & 1))) & 0xF;
+            const int8_t* g = (const int8_t*)&kIQ1S[qs[l] | ((nib & 7) << 8)];
+            const float delta = (nib & 8) ? -0.125f : 0.125f;
+            const float dl = l < 2 ? dl1 : dl2;
+            for (int j = 0; j < 8; j++) y[j] = dl * (g[j] + delta);
+          }
+        }
+      }
+      return;
+    case QType::IQ2_XS:
+      for (int64_t b = 0; b < n / 256; b++, s += 74) {
+        const float d = fp16_to_f32(rd16(s));
+        const uint8_t* qs = s + 2;
+        const uint8_t* scales = s + 66;
+        for (int ib = 0; ib < 8; ib++) {
+          const float db0 = d * (0.5f + (scales[ib] & 0xF)) * 0.25f;
+          const float db1 = d * (0.5f + (scales[ib] >> 4)) * 0.25f;
+          for (int l = 0; l < 4; l++, y += 8) {
+            const uint16_t w = rd16(qs + 8 * ib + 2 * l);
+            const uint8_t* g = (const uint8_t*)&kIQ2XS[w & 511];
+            const uint8_t sg = kSigns[w >> 9];
+            const float db = l < 2 ? db0 : db1;
+            for (int j = 0; j < 8; j++) y[j] = db * g[j] * (sg & (1 << j) ? -1.f : 1.f);
           }
         }
       }
@@ -148,8 +235,17 @@ std::vector<uint8_t> random_blocks(QType t, int64_t n, uint32_t seed, float scal
       case QType::F32: { float f = nd(rng) * scale * 10; memcpy(p, &f, 4); } break;
       case QType::F16: put16(p, h(nd(rng) * scale * 10)); break;
       case QType::BF16: { float f = nd(rng) * scale * 10; uint32_t u; memcpy(&u, &f, 4); put16(p, (uint16_t)(u >> 16)); } break;
-      case QType::Q8_0: case QType::IQ4_NL: case QType::IQ1_S: case QType::IQ2_XXS:
+      case QType::Q8_0: case QType::IQ4_NL: case QType::IQ1_S: case QType::IQ2_XXS: case QType::IQ2_XS:
         put16(p, h(t == QType::Q8_0 ? sc / 16 : sc)); break;
+      case QType::IQ1_M: {
+        uint16_t dh = h(sc);
+        for (int k = 0; k < 4; k++) {
+          uint16_t sw = (uint16_t)((rd16(p + 48 + 2 * k) & 0x0FFF) | (((dh >> (4 * k)) & 0xF) << 12));
+          put16(p + 48 + 2 * k, sw);
+        }
+      } break;
+      case QType::Q2_K: put16(p + 80, h(sc / 8)); put16(p + 82, h(sc / 4)); break;
+      case QType::Q3_K: put16(p + 108, h(sc / 16)); break;
       case QType::Q5_K: put16(p, h(sc / 8)); put16(p + 2, h(sc / 4)); break;
       case QType::Q6_K: put16(p + 208, h(sc / 32)); break;
       case QType::MXFP4: p[0] = (uint8_t)(120 + byte(rng) % 8); break;

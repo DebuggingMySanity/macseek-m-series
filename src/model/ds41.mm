@@ -48,7 +48,7 @@ struct Model::Impl {
   int maxn = 0;
   // activations
   Buffer h, x, sub, mixA, mixF, qa, qrn, q, kv, ckv, cgate, iq, iw, aout, aout16, otmp, oa, rlog, rids, rw;
-  Buffer embrows, erow, edeq, ekv, logits, amax_i, amax_v, moe_dec_scratch;
+  Buffer embrows, erow, edeq, ekv, logits, amax_i, amax_v, topk_v, topk_i, topk_lse, moe_dec_scratch;
   Buffer moe_scr[2], route_dev[2];
   Buffer pids, pw;                   // (unused)
   Buffer plog;                       // decode: router logits of layers l+1..l+D applied to layer l's FFN input
@@ -56,8 +56,10 @@ struct Model::Impl {
   Buffer dbg, dbg2;                        // MACSEEK_DBG_DUMP: per-layer FFN input x (after attention) / layer output x
   Buffer erow_b[2]; int erow_cur = 0;   // engram row buffers: current chunk / next chunk prefetch
   struct EPend { bool active = false; const int32_t* toks = nullptr; int n = 0, pos = 0, b = 0; EngramFetcher::Ticket t0, t1; } epend;
-  Buffer tbl;                        // decode table mode: [40][6][3] device addresses of the routed experts                     // prefill: router logits of layer l+1 on layer l's FFN input, [n][384]
-  arch::Scratch asc2;                // second scratch for the predictor router (same kernel family)   // prefill MoE scratch + routing tables (double-buffered)
+  Buffer tbl;                        // decode table mode: [40][6][3] device addresses of the routed experts
+  arch::Scratch asc2;                // second scratch for the predictor router (same kernel family)
+  bool weights_resident = false;
+  bool cache_flushed = false;
 };
 
 static W wt(const Weights& w, const std::string& name) {
@@ -83,13 +85,16 @@ static void linear(Enc& e, const W& w, const Buffer& x, const Buffer& y, int n, 
   else q::encode_matmul(e, w.t, w.b, w.rows, w.cols, x, y, n, acc);
 }
 
-Model::~Model() = default;
+Model::~Model() {
+  if (p_ && p_->weights_resident && w_) Device::get().remove_resident(w_->buffers());
+}
 
 Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   Timer t;
   auto& d = Device::get();
   g_ = std::make_unique<Gguf>(o.model_path.empty() ? Gguf::default_model_path() : o.model_path);
   w_ = std::make_unique<Weights>(*g_);
+  p_->weights_resident = d.add_resident(w_->buffers());
   te_ = std::make_unique<TokenEmbd>(*g_, w_.get());
   if (o.verbose) fprintf(stderr, "macseek: weights %.2f GiB in %.0f ms (%.1f GB/s)\n", w_->bytes() / 1073741824.0, w_->load_ms(), w_->gbps());
 
@@ -166,13 +171,18 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   P.aout = A(n * 32768 * 4, "aout");
   if (alias) { P.aout16 = P.q.sub(0, n * 32768 * 2); P.otmp = P.q.sub(n * 32768 * 2, n * 8192 * 4); }
   else { P.aout16 = A(n * 32768 * 2, "aout16"); P.otmp = A(n * 8192 * 4, "otmp"); }
+  const size_t emb_rb = (size_t)te_->row_bytes();
+  const size_t eng_rb = (size_t)ef_->row_bytes();
   P.oa = A(n * 8192 * 4, "oa"); P.rlog = A(n * 384 * 4, "rlog"); P.rids = A(n * 6 * 4, "rids"); P.rw = A(n * 6 * 4, "rw");
-  P.embrows = A(n * 4200 + 16384, "embrows"); P.erow = A(2 * n * 24 * 144 + 16384, "erow");
-  P.erow_b[0] = P.erow; P.erow_b[1] = A(2 * n * 24 * 144 + 16384, "erow2");
+  P.embrows = A(n * emb_rb + 16384, "embrows"); P.erow = A(2 * n * 24 * eng_rb + 16384, "erow");
+  P.erow_b[0] = P.erow; P.erow_b[1] = A(2 * n * 24 * eng_rb + 16384, "erow2");
   P.dbg = A(80 * 5120 * 4 + 16384, "dbg"); P.dbg2 = A(3 * 8 * 32768 * 4 + 16384, "dbg2");
   P.edeq = A(n * 6144 * 4, "edeq"); P.ekv = A(alias ? (n + 1) * 25600 * 4 : 2 * n * 25600 * 4, "ekv");
-  P.logits = A((size_t)std::max(o.max_logits_rows, 1) * cfg_.vocab * 4, "logits");
+  // Allocate 1 logits row (517 KiB) at startup; grow on demand only if logits_all (macseek logits) is requested.
+  // Saves 504 MiB for the expert arena in serve / gen / bench / snapshot.
+  P.logits = A((size_t)cfg_.vocab * 4, "logits");
   P.amax_i = A(64, "amax_i"); P.amax_v = A(64, "amax_v");
+  P.topk_v = A(64 * 4, "topk_v"); P.topk_i = A(64 * 4, "topk_i"); P.topk_lse = A(64, "topk_lse");
   P.pids = A(64, "pids"); P.pw = A(64, "pw"); P.plog = A(4 * 384 * 4, "plog"); P.plog_n = A(n * 384 * 4, "plog_n"); P.tbl = A(40 * 4096, "tbl");
   P.asc2 = arch::Scratch::create(64, 1);
   P.moe_dec_scratch = A(q::moe_decode_scratch_bytes(), "moe_dec");
@@ -185,17 +195,21 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   // expert cache last: it takes what is left
   ExpertLayout layout = ExpertLayout::from_gguf(*g_);
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
-  // memory freed by a process that just exited takes a few seconds to show up as available: wait until it settles
+  const uint64_t planned = 1ull << 30;  // prefill transients + slack (logits_all is lazy, scratch aliasing is on)
+  const uint64_t headroom = (uint64_t)(env_f("MACSEEK_HEADROOM_GB", 8.0) * 1073741824.0);
+  const uint64_t cap = (uint64_t)(env_f("MACSEEK_ARENA_CAP_GB", 46.0) * 1073741824.0);
+  // memory freed by a process that just exited takes a few seconds to show up: settle only if we are below cap
   MemStatus ms0 = mem_status();
-  for (int i = 0; i < 40; i++) {
-    usleep(250000);
-    MemStatus m1 = mem_status();
-    bool settled = m1.available < ms0.available + (256ull << 20);
-    ms0 = m1;
-    if (settled && i >= 3) break;
+  if (o.arena_gb <= 0 && ms0.available < planned + headroom + cap) {
+    for (int i = 0; i < 40; i++) {
+      usleep(250000);
+      MemStatus m1 = mem_status();
+      bool settled = m1.available < ms0.available + (256ull << 20);
+      ms0 = m1;
+      if (settled && i >= 3) break;
+    }
   }
-  uint64_t planned = 2ull << 30;  // prefill transients + slack
-  uint64_t arena = o.arena_gb > 0 ? (uint64_t)(o.arena_gb * 1073741824.0) : recommend_arena_bytes(planned, (uint64_t)(env_f("MACSEEK_HEADROOM_GB", 10) * 1073741824.0), 40ull << 30);
+  uint64_t arena = o.arena_gb > 0 ? (uint64_t)(o.arena_gb * 1073741824.0) : recommend_arena_bytes(planned, headroom, cap);
   co.arena_bytes = arena;
   cache_ = std::make_unique<ExpertCache>(layout, co);
   if (o.verbose) {
@@ -220,12 +234,36 @@ int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* log
     next_toks_ = last ? nullptr : toks + i + m;
     next_n_ = last ? 0 : std::min(o_.max_chunk, n - i - m);
     next = forward(toks + i, m, logits_all ? logits_all + (size_t)i * cfg_.vocab : nullptr, last ? logits_last : nullptr, 0.f, 0);
-    // Scan-resistant expert cache across chunks (MACSEEK_PF_PIN=1): a chunk streams ~all 15K experts through an arena
-    // that holds a fraction of them, so LRU keeps nothing for the next chunk. Instead pin what is resident (most used
-    // first), keeping MACSEEK_PF_PIN_FREE slots per class unpinned for streaming. Released at the next decode.
+    // Scan-resistant expert cache across chunks (MACSEEK_PF_PIN=1): pin hot resident experts per class, scaled by
+    // the number of layers in each class so multi-class models (e.g. 1214's 8 quant combos) pin in every class.
     static const bool pf_pin = env_int("MACSEEK_PF_PIN", 1) != 0;
+    static const bool pf_pin_flat = getenv("MACSEEK_PF_PIN_FREE") != nullptr;
     static const int pf_pin_free = (int)env_int("MACSEEK_PF_PIN_FREE", 1200);
-    if (pf_pin && m >= 1024) pinned_ += cache_->pin_resident(pf_pin_free);
+    static const int pf_pin_free_pl = (int)env_int("MACSEEK_PF_PIN_FREE_PER_LAYER", 30);
+    if (pf_pin && m >= 1024) {
+      pinned_ += pf_pin_flat ? cache_->pin_resident(pf_pin_free) : cache_->pin_resident_per_layer(pf_pin_free_pl, 32);
+    }
+    if (progress_) progress_(i + m, n);
+  }
+  next_toks_ = nullptr; next_n_ = 0;
+  return next;
+}
+
+int32_t Model::prefill_topk(const int32_t* toks, int n, int k, float temperature, TopKOut& out) {
+  int32_t next = -1;
+  for (int i = 0; i < n; i += o_.max_chunk) {
+    int m = std::min(o_.max_chunk, n - i);
+    bool last = i + m == n;
+    next_toks_ = last ? nullptr : toks + i + m;
+    next_n_ = last ? 0 : std::min(o_.max_chunk, n - i - m);
+    next = forward(toks + i, m, nullptr, nullptr, temperature, 0, last ? &out : nullptr, last ? k : 0);
+    static const bool pf_pin = env_int("MACSEEK_PF_PIN", 1) != 0;
+    static const bool pf_pin_flat = getenv("MACSEEK_PF_PIN_FREE") != nullptr;
+    static const int pf_pin_free = (int)env_int("MACSEEK_PF_PIN_FREE", 1200);
+    static const int pf_pin_free_pl = (int)env_int("MACSEEK_PF_PIN_FREE_PER_LAYER", 30);
+    if (pf_pin && m >= 1024) {
+      pinned_ += pf_pin_flat ? cache_->pin_resident(pf_pin_free) : cache_->pin_resident_per_layer(pf_pin_free_pl, 32);
+    }
     if (progress_) progress_(i + m, n);
   }
   next_toks_ = nullptr; next_n_ = 0;
@@ -237,13 +275,30 @@ int32_t Model::decode(int32_t tok, float* logits, float temperature, uint64_t se
   return forward(&tok, 1, nullptr, logits, temperature, seed);
 }
 
+int32_t Model::decode_topk(int32_t tok, int k, float temperature, TopKOut& out) {
+  if (pinned_) { cache_->unpin_resident(); pinned_ = 0; }
+  return forward(&tok, 1, nullptr, nullptr, temperature, 0, &out, k);
+}
+
 // ------------------------------------------------------------------------------------------------------------------
-int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* logits_last, float temperature, uint64_t seed) {
+int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* logits_last, float temperature, uint64_t seed,
+                       TopKOut* topk_out, int topk_k) {
   auto& P = *p_;
   Timer tt;
   const int start = pos_;
   const int V = cfg_.vocab;
   if (logits_all && n > o_.max_logits_rows) { fprintf(stderr, "macseek: logits_all needs n <= %d\n", o_.max_logits_rows); abort(); }
+  if (logits_all) {
+    const size_t need = (size_t)n * V * 4;
+    if (P.logits.size < need) {
+      Device::get().release(P.logits);
+      P.logits = Device::get().alloc((size_t)std::max(o_.max_logits_rows, n) * V * 4, "logits");
+    }
+  }
+  const size_t emb_rb = (size_t)te_->row_bytes();
+  const size_t eng_rb = (size_t)ef_->row_bytes();
+  const int emb_type = (int)te_->type();
+  const int eng_type = (int)ef_->type();
 
   // ---- CPU: engram hashes + rows (async), token embedding rows ----
   Timer te;
@@ -259,7 +314,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       for (int c = 0; c < 24; c++) { r0[t * 24 + c] = hs[t * 48 + c]; r1[t * 24 + c] = hs[t * 48 + 24 + c]; }
     char* dst = (char*)P.erow_b[b].cpu();
     t0 = ef_->fetch(r0.data(), r0.size(), dst);
-    t1 = ef_->fetch(r1.data(), r1.size(), dst + (size_t)m * 24 * 144);
+    t1 = ef_->fetch(r1.data(), r1.size(), dst + (size_t)m * 24 * eng_rb);
   };
   EngramFetcher::Ticket tk0, tk1;
   if (P.epend.active && P.epend.toks == toks && P.epend.n == n && P.epend.pos == pos_) {
@@ -274,19 +329,32 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   P.epend.active = false;
   P.erow = P.erow_b[P.erow_cur];
   te_->fetch(toks, n, P.embrows.cpu());
-  tk0.wait(); tk1.wait();
+
+  const bool dec = n == 1;
+  static const bool tbl_mode = env_int("MACSEEK_DEC_TABLE", 1) != 0;
+  static const bool dec_layer_mod = env_int("MACSEEK_DEC_LAYER", 1) != 0;
+  static const bool force2 = env_int("MACSEEK_PROF_FORCE", 0) == 2;
+  const bool dec_tbl = dec && tbl_mode && !force2;
+  const bool use_dmod = dec_tbl && dec_layer_mod;
+  static const DecOptions dopt_cached = [&] { DecOptions o = DecOptions::from_env(); o.actq_out = o_.actq_out; return o; }();
+  static const bool dec_engram_overlap_flag = env_int("MACSEEK_DEC_ENGRAM_OVERLAP", 1) != 0;
+  const bool dec_engram_overlap = use_dmod && dec_engram_overlap_flag && dopt_cached.engram_bg == 0 &&
+                                  !getenv("MACSEEK_DBG_HASH") && !getenv("MACSEEK_DBG_EROW") && !getenv("MACSEEK_DBG_DUMP");
+  if (!dec_engram_overlap) {
+    tk0.wait(); tk1.wait();
+  }
   if (getenv("MACSEEK_DBG_HASH")) {
     auto fnv = [](const void* p, size_t nb) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < nb; i++) h = (h ^ ((const uint8_t*)p)[i]) * 1099511628211ull; return h; };
-    fprintf(stderr, "dbg-hash: n %d embrows %016llx erow %016llx toks %016llx\n", n, (unsigned long long)fnv(P.embrows.cpu(), (size_t)n * 4200),
-            (unsigned long long)fnv(P.erow.cpu(), (size_t)2 * n * 24 * 144), (unsigned long long)fnv(toks, (size_t)n * 4));
+    fprintf(stderr, "dbg-hash: n %d embrows %016llx erow %016llx toks %016llx\n", n, (unsigned long long)fnv(P.embrows.cpu(), (size_t)n * emb_rb),
+            (unsigned long long)fnv(P.erow.cpu(), (size_t)2 * n * 24 * eng_rb), (unsigned long long)fnv(toks, (size_t)n * 4));
   }
   if (const char* dp = getenv("MACSEEK_DBG_DUMP"); dp && n == 1 && getenv("MACSEEK_DBG_EROW")) {
     FILE* f = fopen((std::string(dp) + ".erow").c_str(), "ab");
     fwrite(toks, 4, 1, f);
     std::vector<uint32_t> hs(48); EngramHasher::State st0 = hasher_->state();
     fwrite(&st0, sizeof st0, 1, f);
-    fwrite(P.erow.cpu(), 1, 2 * 24 * 144, f);
-    fwrite(P.embrows.cpu(), 1, 4200, f);
+    fwrite(P.erow.cpu(), 1, 2 * 24 * eng_rb, f);
+    fwrite(P.embrows.cpu(), 1, emb_rb, f);
     fclose(f);
   }
   if (engram_ahead && next_toks_ && next_n_ > 0) {
@@ -297,14 +365,13 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   }
   double engram_ms = te.ms();
 
-  const bool dec = n == 1;
   Buffer h = P.h.sub(0, (size_t)n * 20480 * 4);
   double wait_ms = 0, exp_ms = 0, gpu_ms = 0, moe_gpu_ms = 0, route_ms = 0;
   long experts_used = 0, groups_run = 0;
   const LayerStats st0 = cache_->total_stats();
 
   auto e = std::make_unique<Enc>();
-  arch::encode_embed_q6k(*e, P.embrows, 4200, h, n, 4);
+  arch::encode_embed(*e, emb_type, P.embrows, (uint32_t)emb_rb, h, n, 4);
   e->barrier();   // the layer-0 hc step reads h (with lazy engram kv nothing else separates them)
   // layer-0 attention mix_prev = identity (pre = [1,0,0,0])
   {
@@ -319,28 +386,23 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   for (int s = 0; s < 2; s++)
     ekv_l[s] = !scr_alias ? P.ekv.sub((size_t)s * P.maxn * 25600 * 4, (size_t)n * 25600 * 4)
              : n == 1 ? P.ekv.sub((size_t)s * 25600 * 4, 25600 * 4) : P.ekv.sub(0, (size_t)n * 25600 * 4);
-  // Table decode encodes each layer through model/dec_layer (docs/modules/dec_gpu.md): MACSEEK_DEC_FUSE etc. select the
-  // fused variants; MACSEEK_DEC_LAYER=0 = the previous inline encoding below (same dispatch sequence as FUSE=0).
-  static const bool tbl_mode = env_int("MACSEEK_DEC_TABLE", 1) != 0;
-  static const bool dec_layer_mod = env_int("MACSEEK_DEC_LAYER", 1) != 0;
-  static const bool force2 = env_int("MACSEEK_PROF_FORCE", 0) == 2;
-  const bool dec_tbl = dec && tbl_mode && !force2;
-  const bool use_dmod = dec_tbl && dec_layer_mod;
   DecCtx dctx;
   if (use_dmod) {
-    static const DecOptions dopt = [&] { DecOptions o = DecOptions::from_env(); o.actq_out = o_.actq_out; return o; }();
-    dctx.cfg = &cfg_; dctx.L = &P.L; dctx.pred_w = &P.pred_w; dctx.ast = &P.ast; dctx.asc = &P.asc; dctx.o = dopt;
+    dctx.cfg = &cfg_; dctx.L = &P.L; dctx.pred_w = &P.pred_w; dctx.ast = &P.ast; dctx.asc = &P.asc; dctx.o = dopt_cached;
+    dctx.engram_type = eng_type; dctx.engram_row_bytes = (uint32_t)eng_rb;
     DecBufs& B = dctx.B;
     B.h = h; B.h2 = P.h.sub(20480 * 4, 20480 * 4);   // decode uses row 0 of P.h; row 1 = ping-pong state
     B.x = P.x; B.sub = P.sub; B.mixA = P.mixA; B.mixF = P.mixF;
     B.qa = P.qa; B.qrn = P.qrn; B.q = P.q; B.kv = P.kv; B.ckv = P.ckv; B.cgate = P.cgate; B.iq = P.iq; B.iw = P.iw;
     B.aout = P.aout; B.oa = P.oa; B.rids = P.rids; B.rw = P.rw; B.plog = P.plog;
     B.ekv[0] = ekv_l[0]; B.ekv[1] = ekv_l[1]; B.moe_scratch = P.moe_dec_scratch; B.edeq = P.edeq;
-    encode_dec_prologue(*e, dctx, P.erow.sub(0, 2 * 24 * 144));
+    if (dec_engram_overlap) dctx.hcur = 0;  // engram_kv deferred until right before layer 1 (overlapped with layer 0)
+    else encode_dec_prologue(*e, dctx, P.erow.sub(0, 2 * 24 * eng_rb));
   } else
   for (int s = 0; s < 2 && !lazy_ekv; s++) {
     const int l = cfg_.engram_layers[s];
-    arch::encode_iq4nl_rows(*e, P.erow.sub((size_t)s * n * 24 * 144, (size_t)n * 24 * 144), 144, P.edeq, n * 24);
+    arch::encode_engram_rows(*e, eng_type, P.erow.sub((size_t)s * n * 24 * eng_rb, (size_t)n * 24 * eng_rb),
+                             (uint32_t)eng_rb, P.edeq, n * 24);
     e->barrier();
     linear(*e, P.L[l].engram_kv, P.edeq, ekv_l[s], n);
     e->barrier();
@@ -396,7 +458,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       if (lazy_ekv) {
         const int se = l == cfg_.engram_layers[0] ? 0 : 1;
         E.barrier();
-        arch::encode_iq4nl_rows(E, P.erow.sub((size_t)se * n * 24 * 144, (size_t)n * 24 * 144), 144, P.edeq, n * 24);
+        arch::encode_engram_rows(E, eng_type, P.erow.sub((size_t)se * n * 24 * eng_rb, (size_t)n * 24 * eng_rb),
+                                 (uint32_t)eng_rb, P.edeq, n * 24);
         E.barrier();
         linear(E, L.engram_kv, P.edeq, ekv_l[se], n);
         E.barrier();
@@ -498,7 +561,12 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     } else {
       q::encode_matvec(E, P.head.t, P.head.b, P.head.rows, P.head.cols, P.x.sub((size_t)(n - 1) * 5120 * 4, 5120 * 4), P.logits, false);
       E.barrier();
-      arch::encode_argmax(E, P.logits, 1, V, P.amax_i, P.amax_v, P.asc, temperature, seed);
+      if (topk_out) {
+        const int k = std::clamp(topk_k, 1, arch::kSampleK);
+        arch::encode_topk(E, P.logits, 1, V, k, temperature > 0.f ? temperature : 1.f, P.topk_v, P.topk_i, P.topk_lse, P.asc);
+      } else {
+        arch::encode_argmax(E, P.logits, 1, V, P.amax_i, P.amax_v, P.asc, temperature, seed);
+      }
     }
   };  bool head_done = false;
   // Each layer's expert-address table gets its own 1 KB (MACSEEK_TBL_STRIDE): with a packed table the GPU's read of
@@ -514,10 +582,14 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     id<MTLDevice> dev = (__bridge id<MTLDevice>)Device::get().device();
     static id<MTLSharedEvent> rdy = [dev newSharedEvent];
     static id<MTLSharedEvent> go = [dev newSharedEvent];
-    static uint64_t tb = 0;
+    static id<MTLSharedEvent> eng_ev = [dev newSharedEvent];
+    static id<MTLFence> f_eng = [dev newFence];
+    static uint64_t tb = 0, eng_seq = 0;
     const uint64_t b0 = tb;
     tb += cfg_.n_layers;
-    const std::vector<Buffer> arena = cache_->buffers();
+    const uint64_t ev_eng = dec_engram_overlap ? ++eng_seq : 0;
+    static const std::vector<Buffer> no_arena;
+    const std::vector<Buffer>& arena = cache_->arena_resident() ? no_arena : cache_->buffers();
     // MACSEEK_DEC_SYNC (docs/modules/dec_sync.md): how the GPU hides the per-layer router handshake.
     //   event  (0, default): signal rdy; wait go; whole MoE. The GPU idles for the full round trip (~X 15 us GPU->CPU
     //          + CPU + Y 30-60 us CPU->GPU wake-up; bench/sync_probe).
@@ -547,6 +619,15 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     };
     for (int l = 0; l < cfg_.n_layers; l++) {
       LayerW& L = P.L[l];
+      if (dec_engram_overlap && l == cfg_.engram_layers[0]) {
+        // Layer 0 finished; wait for CPU engram fetch (already done while layer 0 ran) and prepare both engram layers.
+        [ce_of(*e) updateFence:f_eng];
+        e->between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:eng_ev value:ev_eng]; });
+        [ce_of(*e) waitForFence:f_eng];
+        const Buffer erow_dec = P.erow.sub(0, 2 * 24 * eng_rb);
+        encode_dec_engram_prepare(*e, dctx, erow_dec, 0);
+        encode_dec_engram_prepare(*e, dctx, erow_dec, 1);
+      }
       encode_attn_side(*e, l);
       if (dbg_path) dbg_copy(2 * l, P.x);
       const auto& lay = cache_->layout().layers[l];
@@ -589,6 +670,13 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     std::vector<int32_t> dbg_ids;
     prof_.encode_ms += tenc.ms();
     e->commit();
+    if (dec_engram_overlap) {
+      // Wait for async engram rows while GPU executes embed + layer 0 (~0.7-1 ms vs ~0.32 ms engram fetch).
+      Timer tw_e;
+      tk0.wait(); tk1.wait();
+      eng_ev.signaledValue = ev_eng;
+      engram_ms += tw_e.ms();
+    }
     std::vector<ExpertLease> leases;
     leases.reserve(cfg_.n_layers);
     for (int l = 0; l < cfg_.n_layers; l++) {
@@ -867,7 +955,17 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   e->wait();
   wait_ms += tw.ms();
   gpu_ms += e->gpu_ms();
-  next = *(const int32_t*)P.amax_i.cpu();
+  if (!P.cache_flushed) { Device::get().flush_shader_cache(); P.cache_flushed = true; }
+  if (topk_out) {
+    const int k = std::clamp(topk_k, 1, arch::kSampleK);
+    topk_out->k = k;
+    memcpy(topk_out->vals, P.topk_v.cpu(), (size_t)k * 4);
+    memcpy(topk_out->ids, P.topk_i.cpu(), (size_t)k * 4);
+    topk_out->lse = *(const float*)P.topk_lse.cpu();
+    next = (int32_t)topk_out->ids[0];
+  } else {
+    next = *(const int32_t*)P.amax_i.cpu();
+  }
   if (getenv("MACSEEK_DBG_PF") && !dec) {
     FILE* f = fopen(getenv("MACSEEK_DBG_PF"), "ab");
     fwrite(P.dbg.cpu(), 4, 80 * 5120, f);

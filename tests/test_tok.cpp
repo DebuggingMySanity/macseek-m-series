@@ -220,8 +220,22 @@ static void test_chat_misc() {
   o.drop_thinking = false;
   o.reasoning_effort = json::Value("medium");
   CHECK(chat::format(msgs, json::Value(), json::Value(), o, out));
-  CHECK(out.find("Reasoning Effort: 62") != std::string::npos);
+  CHECK(out.find("Reasoning Effort: 75") != std::string::npos);
   CHECK(out.find("<｜Assistant｜><think>r1</think>yo") != std::string::npos);
+  // 1214 effort aliases: minimal=50, xhigh=75, none turns thinking off when thinking_mode is omitted
+  o.reasoning_effort = json::Value("minimal");
+  CHECK(chat::format(msgs, json::Value(), json::Value(), o, out) && out.find("Reasoning Effort: 50") != std::string::npos);
+  o.reasoning_effort = json::Value("xhigh");
+  CHECK(chat::format(msgs, json::Value(), json::Value(), o, out) && out.find("Reasoning Effort: 75") != std::string::npos);
+  {
+    json::Value rq = json::Value::object();
+    rq.set("messages", msgs);
+    rq.set("reasoning_effort", json::Value("none"));
+    chat::Options res;
+    std::string rout;
+    CHECK(chat::format_request(rq, rout, nullptr, &res) && res.thinking_mode == "chat");
+    CHECK(rout.find("Reasoning Effort:") == std::string::npos);
+  }
   o = chat::Options();
   o.thinking_mode = "chat";
   o.add_generation_prompt = false;

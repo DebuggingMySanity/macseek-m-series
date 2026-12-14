@@ -59,6 +59,7 @@ class EngramFetcher {
 
   uint32_t row_bytes() const { return row_bytes_; }
   uint64_t n_rows() const { return n_rows_; }
+  GType type() const { return type_; }
   const EngramOptions& options() const { return o_; }
   EngramStats stats() const;
   void reset_stats();
@@ -70,6 +71,7 @@ class EngramFetcher {
   int fd_ = -1;
   uint64_t base_ = 0, n_rows_ = 0;
   uint32_t row_bytes_ = 0;
+  GType type_ = GType::IQ4_NL;
   EngramOptions o_;
   std::unique_ptr<IoPool> pool_;
   // set-associative row cache

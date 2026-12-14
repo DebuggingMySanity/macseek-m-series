@@ -1,12 +1,16 @@
 #pragma once
-// Where the DeepSeek-V4.1-Flash-1017 UD-IQ1_S GGUF lives.
-//   MACSEEK_MODEL_DIR  directory holding the 5 UD-IQ1_S split files (wins if set)
+// Locate a DeepSeek-V4.1-Flash GGUF (split 1 of N, e.g. 1214 GSQ-RCO 7-split or 1017 UD-IQ1_S 5-split):
+//   MACSEEK_MODEL      direct path to split 1 (handled by Gguf::default_model_path)
+//   MACSEEK_MODEL_DIR  directory holding *-00001-of-*.gguf (or a single .gguf)
 //   otherwise the Hugging Face hub cache: $HF_HUB_CACHE, else $HF_HOME/hub, else ~/.cache/huggingface/hub,
-//   repo unsloth/DeepSeek-V4.1-Flash-1017-GGUF, pinned snapshot first, then any other snapshot that has the files.
+//   checking AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF (IQ2_XXS-Engram-Q3_K, IQ2_XS-Engram-Q2_K, IQ2_XS)
+//   and unsloth/DeepSeek-V4.1-Flash-1017-GGUF (UD-IQ1_S).
 #include <dirent.h>
 #include <sys/stat.h>
+#include <algorithm>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace ms {
 
@@ -19,24 +23,68 @@ inline std::string hf_hub_dir() {
   return std::string(home ? home : "") + "/.cache/huggingface/hub";
 }
 
-inline std::string default_model_dir() {
-  if (const char* e = getenv("MACSEEK_MODEL_DIR"); e && *e) return e;
-  const std::string snaps = hf_hub_dir() + "/models--unsloth--DeepSeek-V4.1-Flash-1017-GGUF/snapshots/";
+// Find the first split ("*-00001-of-*.gguf", else any non-mmproj/non-dspark "*.gguf") inside `dir`.
+inline std::string find_split1_in_dir(const std::string& dir) {
+  DIR* d = opendir(dir.c_str());
+  if (!d) return "";
+  std::vector<std::string> split1, any;
+  while (dirent* ent = readdir(d)) {
+    std::string n = ent->d_name;
+    if (n.size() < 6 || n.substr(n.size() - 5) != ".gguf") continue;
+    if (n.find("-00001-of-") != std::string::npos) split1.push_back(n);
+    else if (n.find("mmproj") == std::string::npos && n.find("DSpark") == std::string::npos &&
+             n.find("dspark") == std::string::npos)
+      any.push_back(n);
+  }
+  closedir(d);
+  std::sort(split1.begin(), split1.end());
+  if (!split1.empty()) return dir + "/" + split1[0];
+  std::sort(any.begin(), any.end());
+  if (!any.empty()) return dir + "/" + any[0];
+  return "";
+}
+
+inline std::string default_model_split1() {
+  if (const char* e = getenv("MACSEEK_MODEL_DIR"); e && *e) {
+    std::string f = find_split1_in_dir(e);
+    return f.empty() ? std::string(e) + "/" + kModelSplit1 : f;
+  }
+  const std::string hub = hf_hub_dir();
+  // 1) AtomicChat 1214 GSQ-RCO snapshots
+  {
+    const std::string snaps = hub + "/models--AtomicChat--DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/snapshots/";
+    static const char* kSubs[] = {"IQ2_XXS-Engram-Q3_K", "IQ2_XS-Engram-Q2_K", "IQ2_XS", "Q2_K-Fast"};
+    if (DIR* dir = opendir(snaps.c_str())) {
+      while (dirent* ent = readdir(dir)) {
+        if (ent->d_name[0] == '.') continue;
+        for (const char* sub : kSubs) {
+          std::string f = find_split1_in_dir(snaps + ent->d_name + "/" + sub);
+          if (!f.empty()) { closedir(dir); return f; }
+        }
+      }
+      closedir(dir);
+    }
+  }
+  // 2) Unsloth 1017 UD-IQ1_S (pinned snapshot first, then any snapshot)
+  const std::string snaps = hub + "/models--unsloth--DeepSeek-V4.1-Flash-1017-GGUF/snapshots/";
   const std::string pinned = snaps + "8a6ec9cf118e785a362ea94ee123c61c70553be6/UD-IQ1_S";
-  struct stat st;
-  auto has = [&](const std::string& d) { return stat((d + "/" + kModelSplit1).c_str(), &st) == 0; };
-  if (has(pinned)) return pinned;
+  if (std::string f = find_split1_in_dir(pinned); !f.empty()) return f;
   if (DIR* dir = opendir(snaps.c_str())) {
     while (dirent* ent = readdir(dir)) {
       if (ent->d_name[0] == '.') continue;
-      std::string d = snaps + ent->d_name + "/UD-IQ1_S";
-      if (has(d)) { closedir(dir); return d; }
+      std::string f = find_split1_in_dir(snaps + ent->d_name + "/UD-IQ1_S");
+      if (!f.empty()) { closedir(dir); return f; }
     }
     closedir(dir);
   }
-  return pinned;  // not found: callers report the missing file
+  return pinned + "/" + kModelSplit1;  // not found: callers report the missing file
 }
 
-inline std::string default_model_split1() { return default_model_dir() + "/" + kModelSplit1; }
+inline std::string default_model_dir() {
+  if (const char* e = getenv("MACSEEK_MODEL_DIR"); e && *e) return e;
+  std::string f = default_model_split1();
+  size_t s = f.find_last_of('/');
+  return s == std::string::npos ? "." : f.substr(0, s);
+}
 
 }  // namespace ms

@@ -84,6 +84,42 @@ kernel void arch_iq4nl_rows(device const uchar* src [[buffer(0)]],
   o[j + 16] = d * arch_kvalues_iq4nl[q >> 4];
 }
 
+// Q3_K rows -> F32. A row = 256 values = 1 block of {hm[32]; qs[64]; sc[12]; f16 d} (110 B).
+// grid: n_rows * 256 threads.
+kernel void arch_q3k_rows(device const uchar* src [[buffer(0)]],
+                          device float* dst [[buffer(1)]],
+                          constant uint2& nr_stride [[buffer(2)]],
+                          uint i [[thread_position_in_grid]]) {
+  const uint row = i >> 8, idx = i & 255;
+  if (row >= nr_stride.x) return;
+  device const uchar* blk = src + (ulong)row * nr_stride.y;
+  const uint h = idx >> 7, j = (idx >> 5) & 3, sub16 = (idx >> 4) & 1, l32 = sub16 * 16 + (idx & 15);
+  const uint is = h * 8 + j * 2 + sub16;
+  const uint lo4 = (is & 8) ? (blk[96 + (is & 7)] >> 4) : (blk[96 + (is & 7)] & 0x0Fu);
+  const uint hi2 = (blk[104 + (is & 3)] >> (2 * (is >> 2))) & 3u;
+  const int sc6 = int(lo4 | (hi2 << 4)) - 32;
+  const float dl = float(*(device const half*)(blk + 108)) * float(sc6);
+  const int q = int((blk[32 + h * 32 + l32] >> (2 * j)) & 3u) - ((blk[l32] & (1u << (h * 4 + j))) ? 0 : 4);
+  dst[(ulong)row * 256 + idx] = dl * float(q);
+}
+
+// Q2_K rows -> F32. A row = 256 values = 1 block of {scales[16]; qs[64]; f16 d; f16 dmin} (84 B).
+// grid: n_rows * 256 threads.
+kernel void arch_q2k_rows(device const uchar* src [[buffer(0)]],
+                          device float* dst [[buffer(1)]],
+                          constant uint2& nr_stride [[buffer(2)]],
+                          uint i [[thread_position_in_grid]]) {
+  const uint row = i >> 8, idx = i & 255;
+  if (row >= nr_stride.x) return;
+  device const uchar* blk = src + (ulong)row * nr_stride.y;
+  const uint h = idx >> 7, j = (idx >> 5) & 3, sub16 = (idx >> 4) & 1, l32 = sub16 * 16 + (idx & 15);
+  const uchar sb = blk[h * 8 + j * 2 + sub16];
+  const float dl = float(*(device const half*)(blk + 80)) * float(sb & 0x0Fu);
+  const float ml = float(*(device const half*)(blk + 82)) * float(sb >> 4);
+  const int q = int((blk[16 + h * 32 + l32] >> (2 * j)) & 3u);
+  dst[(ulong)row * 256 + idx] = dl * float(q) - ml;
+}
+
 struct ArchEmbedParams {
   uint n_tokens;
   uint row_stride;   // bytes between consecutive source rows (>= 4200, even)
@@ -121,4 +157,26 @@ kernel void arch_embed_q6k(device const uchar* rows [[buffer(0)]],
     device float* oc = o + c * p.dim + yb;
     oc[0] = y1; oc[32] = y2; oc[64] = y3; oc[96] = y4;
   }
+}
+
+// Q5_K rows -> F32, replicated `copies` times: h[t][c][0..dim). Block (256 values, 176 B):
+// {f16 d, dmin; sc[12]; qh[32]; qs[128]}. grid: n_tokens * dim threads.
+kernel void arch_embed_q5k(device const uchar* rows [[buffer(0)]],
+                           device float* h [[buffer(1)]],
+                           constant ArchEmbedParams& p [[buffer(2)]],
+                           uint i [[thread_position_in_grid]]) {
+  const uint t = i / p.dim;
+  if (t >= p.n_tokens) return;
+  const uint elem = i - t * p.dim, b = elem >> 8, idx = elem & 255;
+  const uint c = idx >> 6, hf = (idx >> 5) & 1, l = idx & 31, is = 2 * c + hf;
+  device const uchar* blk = rows + (ulong)t * p.row_stride + b * 176;
+  const float d = float(*(device const half*)blk);
+  const float dm = float(*(device const half*)(blk + 2));
+  const uint sc = is < 4 ? (blk[4 + is] & 63u) : ((blk[8 + is] & 0x0Fu) | ((blk[is] >> 6) << 4));
+  const uint mn = is < 4 ? (blk[8 + is] & 63u) : ((blk[8 + is] >> 4) | ((blk[4 + is] >> 6) << 4));
+  const uint ql = (blk[48 + 32 * c + l] >> (4 * hf)) & 0x0Fu;
+  const uint qh = (blk[16 + l] & (1u << is)) ? 16u : 0u;
+  const float y = (d * float(sc)) * float(ql + qh) - (dm * float(mn));
+  device float* o = h + (ulong)t * p.copies * p.dim + elem;
+  for (uint cp = 0; cp < p.copies; cp++) o[cp * p.dim] = y;
 }

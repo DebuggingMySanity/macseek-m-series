@@ -58,6 +58,9 @@ int main() {
       {QType::IQ1_S, QType::IQ1_S, QType::Q6_K, 600, 6, 20, true, kSizes, -1, -1, 40},
       {QType::IQ2_XXS, QType::IQ1_S, QType::Q8_0, 600, 6, 20, true, kSizes, -1, 0, 40},
       {QType::IQ1_S, QType::IQ2_XXS, QType::Q6_K, 256, 6, 64, true, kZipf, -1, -1, 40},
+      {QType::IQ1_M, QType::IQ1_M, QType::Q5_K, 160, 6, 16, true, kZipf, -1, -1, 40},
+      {QType::IQ2_XS, QType::IQ1_M, QType::Q5_K, 128, 6, 12, true, kPopular, -1, 0, 40},
+      {QType::IQ2_XXS, QType::IQ2_XS, QType::Q5_K, 80, 2, 5, true, kPopular, 0, 1, 0},
       {QType::IQ1_S, QType::IQ1_S, QType::Q6_K, 80, 2, 5, true, kPopular, 0, 0, 0},  // previous kernels
       {QType::IQ1_S, QType::IQ2_XXS, QType::Q8_0, 256, 6, 64, true, kZipf, 0, 1, 40},
   };

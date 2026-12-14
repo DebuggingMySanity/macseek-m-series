@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -61,12 +62,15 @@ ExpertCacheOptions ExpertCacheOptions::from_env() {
   long ck = env_int("MACSEEK_READ_CHUNK_KB", -1);
   if (ck >= 0) o.read_chunk = (size_t)ck << 10;
   o.align = (uint32_t)env_int("MACSEEK_IO_ALIGN", o.align);
-  std::string p = env_str("MACSEEK_POLICY", "lru");
-  o.policy = p == "lfu" ? PolicyKind::LFU : p == "static" ? PolicyKind::Static : PolicyKind::LRU;
   o.stats_path = env_str("MACSEEK_ROUTING_STATS", "");
+  const char* def_pol = o.stats_path.empty() ? "lfu" : "static";
+  std::string p = env_str("MACSEEK_POLICY", def_pol);
+  o.policy = p == "lfu" ? PolicyKind::LFU : p == "static" ? PolicyKind::Static : PolicyKind::LRU;
   o.ring_slots = (int)env_int("MACSEEK_RING_SLOTS", o.ring_slots);
   o.prefault = env_int("MACSEEK_ARENA_PREFAULT", 1) != 0;
   o.wire = env_int("MACSEEK_ARENA_MLOCK", 0) != 0;
+  o.class_slack_pct = env_f("MACSEEK_CLASS_SLACK_PCT", 9.0);
+  o.pf_cold = env_int("MACSEEK_PF_COLD", 1) != 0;
   return o;
 }
 
@@ -98,26 +102,56 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
   if (o_.align > kPage || (o_.align & (o_.align - 1))) { fprintf(stderr, "experts: align must be a power of 2 <= 16384\n"); abort(); }
   const int NL = L_.n_layers, NE = L_.n_experts;
   // ---- size classes: exact per-layer regions (max over experts of the 16K-rounded span at offset mod 16K) ----
-  std::map<std::vector<uint64_t>, int> cls_of;
-  layer_class_.assign(NL, 0);
+  std::vector<std::array<uint64_t, 3>> lreg(NL);
+  std::vector<uint64_t> lslot(NL, 0);
   for (int l = 0; l < NL; l++) {
-    std::vector<uint64_t> key;
     for (int k = 0; k < 3; k++) {
       const ExpertMat& m = L_.layers[l].mat[k];
       uint64_t r = 0;
       for (int e = 0; e < NE; e++) r = std::max(r, rup((m.base + (uint64_t)e * m.stride) % kPage + m.len, kPage));
-      key.push_back(r);
+      lreg[l][k] = r;
     }
-    for (int k = 0; k < 3; k++) key.push_back((uint64_t)L_.layers[l].mat[k].type);
-    auto it = cls_of.find(key);
-    if (it == cls_of.end()) {
-      ClassInfo ci; ci.region[0] = key[0]; ci.region[1] = key[1]; ci.region[2] = key[2];
-      ci.slot_bytes = key[0] + key[1] + key[2]; ci.n_slots = 0;
-      it = cls_of.emplace(key, (int)classes_.size()).first;
-      classes_.push_back(ci);
+    lslot[l] = lreg[l][0] + lreg[l][1] + lreg[l][2];
+  }
+  layer_class_.assign(NL, 0);
+  if (o_.class_slack_pct <= 0.0) {
+    std::map<std::vector<uint64_t>, int> cls_of;
+    for (int l = 0; l < NL; l++) {
+      std::vector<uint64_t> key = {lreg[l][0], lreg[l][1], lreg[l][2], (uint64_t)L_.layers[l].mat[0].type,
+                                   (uint64_t)L_.layers[l].mat[1].type, (uint64_t)L_.layers[l].mat[2].type};
+      auto it = cls_of.find(key);
+      if (it == cls_of.end()) {
+        ClassInfo ci; ci.region[0] = key[0]; ci.region[1] = key[1]; ci.region[2] = key[2];
+        ci.slot_bytes = lslot[l]; ci.n_slots = 0;
+        it = cls_of.emplace(key, (int)classes_.size()).first;
+        classes_.push_back(ci);
+      }
+      layer_class_[l] = it->second;
+      classes_[it->second].layers.push_back(l);
     }
-    layer_class_[l] = it->second;
-    classes_[it->second].layers.push_back(l);
+  } else {
+    // Coalesce layers whose slot sizes lie within class_slack_pct % of each bucket's smallest layer, so models with
+    // many mixed quant combos (e.g. 1214's 8 combos) form 2-3 balanced pools instead of starved 1-layer silos.
+    std::vector<int> ord(NL);
+    for (int l = 0; l < NL; l++) ord[l] = l;
+    std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return lslot[a] < lslot[b]; });
+    const double lim = 1.0 + o_.class_slack_pct / 100.0;
+    uint64_t bmin = 0;
+    for (int l : ord) {
+      if (classes_.empty() || (double)lslot[l] > (double)bmin * lim) {
+        ClassInfo ci; ci.region[0] = lreg[l][0]; ci.region[1] = lreg[l][1]; ci.region[2] = lreg[l][2];
+        ci.slot_bytes = lslot[l]; ci.n_slots = 0;
+        classes_.push_back(ci);
+        bmin = lslot[l];
+      }
+      int c = (int)classes_.size() - 1;
+      ClassInfo& ci = classes_[c];
+      for (int k = 0; k < 3; k++) ci.region[k] = std::max(ci.region[k], lreg[l][k]);
+      ci.slot_bytes = ci.region[0] + ci.region[1] + ci.region[2];
+      layer_class_[l] = c;
+      ci.layers.push_back(l);
+    }
+    for (auto& ci : classes_) std::sort(ci.layers.begin(), ci.layers.end());
   }
   // ---- split the arena across classes ----
   const int C = (int)classes_.size();
@@ -233,6 +267,7 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
     p_->consume_ev = [mdev newSharedEvent]; p_->consume_ev.signaledValue = 0;
     p_->feeder = std::thread([this] { stream_feeder(); });
   }
+  if (!o_.dry_io && !p_->bufs.empty()) resident_ = Device::get().add_resident(p_->bufs);
   // ---- static frequency-pinned set ----
   if (o_.policy == PolicyKind::Static && have_stats) {
     p_->pinset.assign((size_t)NL * NE, 0);
@@ -263,6 +298,7 @@ ExpertCache::~ExpertCache() {
     p_->feeder.join();
   }
   pool_.reset();   // joins workers (ring loads still queued finish first)
+  if (resident_) Device::get().remove_resident(p_->bufs);
   for (auto& b : p_->bufs) Device::get().release(b);
   for (auto& m : p_->maps) munmap(m.first, m.second);
 }
@@ -306,8 +342,7 @@ void ExpertCache::load_locked(int s, uint32_t k, int prio) {
   const ClassInfo& ci = classes_[x.cls];
   x.key = k; x.state = Loading; map_[k] = s;
   if (!p_->pinset.empty() && p_->pinset[k] && p_->pin_count[x.cls] < p_->pin_quota[x.cls]) { x.pinned = true; p_->pin_count[x.cls]++; }
-  static const bool cold_pf = env_int("MACSEEK_PF_COLD", 0) != 0;   // prefetches enter at the eviction end
-  if (!x.pinned) { if (cold_pf && prio == 1) p_->policy->on_insert_cold(s, k); else p_->policy->on_insert(s, k); }
+  if (!x.pinned) { if (o_.pf_cold && prio == 1) p_->policy->on_insert_cold(s, k); else p_->policy->on_insert(s, k); }
   inflight_++;
   auto req = std::make_shared<IoRequest>();
   uint64_t region = 0;
@@ -495,6 +530,35 @@ int ExpertCache::pin_resident(int keep_unpinned) {
       unpinned--; total++; pc++;
     }
     if (getenv("MACSEEK_VERBOSE")) fprintf(stderr, "pin_resident: class %d: %d unpinned (%d ready) -> pinned %d\n", c, unpinned + pc, ready, pc);
+  }
+  return total;
+}
+
+int ExpertCache::pin_resident_per_layer(int keep_per_layer, int min_per_class) {
+  std::lock_guard<std::mutex> g(mu_);
+  int total = 0;
+  for (int c = 0; c < (int)classes_.size(); c++) {
+    const int keep = std::max(min_per_class, keep_per_layer * (int)classes_[c].layers.size());
+    int unpinned = 0, ready = 0;
+    std::vector<std::pair<double, int>> cand;
+    for (int s = 0; s < (int)slots_.size(); s++) {
+      const Slot& x = slots_[s];
+      if (x.cls != c || x.pinned) continue;
+      unpinned++;
+      if (x.state == Ready && x.key != ~0u) { cand.push_back({access_[x.key], s}); ready++; }
+    }
+    std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    int pc = 0;
+    for (auto& pr : cand) {
+      if (unpinned <= keep) break;
+      Slot& x = slots_[pr.second];
+      x.pinned = true; x.res_pin = true;
+      p_->policy->on_evict(pr.second, x.key);
+      unpinned--; total++; pc++;
+    }
+    if (getenv("MACSEEK_VERBOSE"))
+      fprintf(stderr, "pin_resident_per_layer: class %d (%zu layers, keep %d): %d unpinned (%d ready) -> pinned %d\n",
+              c, classes_[c].layers.size(), keep, unpinned + pc, ready, pc);
   }
   return total;
 }
@@ -759,9 +823,16 @@ std::string ExpertCache::describe() const {
   for (size_t c = 0; c < classes_.size(); c++) {
     const ClassInfo& ci = classes_[c];
     const ExpertLayerLayout& ll = L_.layers[ci.layers[0]];
-    snprintf(b, sizeof b, "  class %zu: slot %llu B (regions %llu/%llu/%llu, types %s/%s/%s), %d layers, %d slots (%.1f/layer, %.1f%% of experts)\n",
+    bool mixed = false;
+    for (int l : ci.layers)
+      for (int k = 0; k < 3; k++)
+        if (L_.layers[l].mat[k].type != ll.mat[k].type) mixed = true;
+    std::string tdesc = mixed ? "mixed"
+                              : std::string(type_name(ll.mat[0].type)) + "/" + type_name(ll.mat[1].type) + "/" +
+                                    type_name(ll.mat[2].type);
+    snprintf(b, sizeof b, "  class %zu: slot %llu B (regions %llu/%llu/%llu, types %s), %d layers, %d slots (%.1f/layer, %.1f%% of experts)\n",
              c, (unsigned long long)ci.slot_bytes, (unsigned long long)ci.region[0], (unsigned long long)ci.region[1],
-             (unsigned long long)ci.region[2], type_name(ll.mat[0].type), type_name(ll.mat[1].type), type_name(ll.mat[2].type),
+             (unsigned long long)ci.region[2], tdesc.c_str(),
              (int)ci.layers.size(), ci.n_slots, (double)ci.n_slots / ci.layers.size(),
              100.0 * ci.n_slots / (ci.layers.size() * L_.n_experts));
     os << b;

@@ -108,14 +108,27 @@ void dec_bg_flush(Enc& e, DecCtx& c, int upto) {
   if (any) bar(e, c);
 }
 
+void encode_dec_engram_prepare(Enc& e, DecCtx& c, const Buffer& erow, int s) {
+  if (sk(c, kSkipEngram)) return;
+  const Config& cfg = *c.cfg;
+  const size_t span = 24 * (size_t)c.engram_row_bytes;
+  const int l = cfg.engram_layers[s];
+  arch::encode_engram_rows(e, c.engram_type, erow.sub((size_t)s * span, span), c.engram_row_bytes, c.B.edeq, 24);
+  bar(e, c);
+  matvec(e, (*c.L)[l].engram_kv, c.B.edeq, c.B.ekv[s]);
+  bar(e, c);
+}
+
 void encode_dec_prologue(Enc& e, DecCtx& c, const Buffer& erow) {
   const Config& cfg = *c.cfg;
   c.hcur = 0;   // the embedding wrote B.h
   if (sk(c, kSkipEngram)) return;
+  const size_t span = 24 * (size_t)c.engram_row_bytes;
   if (c.o.engram_bg > 0) {   // dequantize both engram layers' rows; the later engram layers' matvecs become chunks
     dec_bg_begin(c);
     for (int s = 0; s < 2; s++)
-      arch::encode_iq4nl_rows(e, erow.sub((size_t)s * 24 * 144, 24 * 144), 144, c.B.edeq.sub((size_t)s * 6144 * 4, 6144 * 4), 24);
+      arch::encode_engram_rows(e, c.engram_type, erow.sub((size_t)s * span, span), c.engram_row_bytes,
+                               c.B.edeq.sub((size_t)s * 6144 * 4, 6144 * 4), 24);
     bar(e, c);
     bool any = false;
     for (int s = 0; s < 2; s++)
@@ -126,13 +139,7 @@ void encode_dec_prologue(Enc& e, DecCtx& c, const Buffer& erow) {
     if (any) bar(e, c);
     return;
   }
-  for (int s = 0; s < 2; s++) {
-    const int l = cfg.engram_layers[s];
-    arch::encode_iq4nl_rows(e, erow.sub((size_t)s * 24 * 144, 24 * 144), 144, c.B.edeq, 24);
-    bar(e, c);
-    matvec(e, (*c.L)[l].engram_kv, c.B.edeq, c.B.ekv[s]);
-    bar(e, c);
-  }
+  for (int s = 0; s < 2; s++) encode_dec_engram_prepare(e, c, erow, s);
 }
 
 void encode_dec_attn_side(Enc& e, DecCtx& c, int l, int pos) {
@@ -291,7 +298,7 @@ void encode_dec_moe_table(Enc& e, DecCtx& c, int l, QType t_gate_up, QType t_dow
   if (!hs) {
     // no handshake: everything in the current encoder (the table must already be valid)
     if (has_gap) { q::encode_moe_decode_table_part(e, m, table, gap); bar(e, c); }
-    e.use_resources(arena);
+    if (!arena.empty()) e.use_resources(arena);
     if (late_sd) q::encode_moe_decode_table_part(e, m, table, q::MoePart::SharedDown);
     if (do_after) q::encode_moe_decode_table_part(e, m, table, after);
   } else {
@@ -305,7 +312,7 @@ void encode_dec_moe_table(Enc& e, DecCtx& c, int l, QType t_gate_up, QType t_dow
     [ce() updateFence:f_gap];
     e.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:go value:v]; });
     [ce() waitForFence:f_gap];
-    e.use_resources(arena);
+    if (!arena.empty()) e.use_resources(arena);
     if (late_sd) q::encode_moe_decode_table_part(e, m, table, q::MoePart::SharedDown);
     if (do_after) q::encode_moe_decode_table_part(e, m, table, after);
   }

@@ -40,7 +40,7 @@ struct EngramFetcher::State {
 EngramFetcher::EngramFetcher(const Gguf& g, const EngramOptions& o) : o_(o) {
   const TensorInfo& t = g.at("per_layer_token_embd.weight");
   fd_ = o.nocache ? g.fd_nocache(t.split) : g.fd(t.split);
-  base_ = t.offset; row_bytes_ = (uint32_t)t.row_bytes(); n_rows_ = (uint64_t)t.ne[1];
+  base_ = t.offset; row_bytes_ = (uint32_t)t.row_bytes(); n_rows_ = (uint64_t)t.ne[1]; type_ = t.type;
   init();
 }
 

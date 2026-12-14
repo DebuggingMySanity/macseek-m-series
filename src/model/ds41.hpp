@@ -50,6 +50,14 @@ struct MemState {
   size_t bytes() const { size_t b = hasher.size(); for (auto& s : spans) b += s.size(); return b; }
 };
 
+// GPU top-k sampling result (avoids copying 517 KB of logits and sorting 129K floats on CPU in serve mode).
+struct TopKOut {
+  float vals[64] = {};
+  uint32_t ids[64] = {};
+  float lse = 0.f;
+  int k = 0;
+};
+
 class Model {
  public:
   explicit Model(const ModelOptions& o = ModelOptions::from_env());
@@ -61,8 +69,12 @@ class Model {
   // Append n tokens. logits_all: [n][vocab] F32 for every position (n <= max_logits_rows) or nullptr.
   // logits_last: [vocab] for the last position or nullptr. Returns the greedy next token after the last position.
   int32_t prefill(const int32_t* toks, int n, float* logits_all = nullptr, float* logits_last = nullptr);
+  // Same, but runs GPU top-k (k <= 64) + exact full-vocab logsumexp on the last position instead of copying logits.
+  int32_t prefill_topk(const int32_t* toks, int n, int k, float temperature, TopKOut& out);
   // Append one token; returns the greedy (temperature 0) or sampled next token. logits: [vocab] or nullptr.
   int32_t decode(int32_t tok, float* logits = nullptr, float temperature = 0.f, uint64_t seed = 0);
+  // Same, returning GPU top-k (k <= 64) + exact full-vocab logsumexp (516 B copy vs 517 KB).
+  int32_t decode_topk(int32_t tok, int k, float temperature, TopKOut& out);
 
   bool save_state(const std::string& path) const;
   bool load_state(const std::string& path);
@@ -89,7 +101,8 @@ class Model {
   int next_n_ = 0;
   long pinned_ = 0;
   std::function<void(int, int)> progress_;   // experts pinned by a multi-chunk prefill (released at the next decode)
-  int32_t forward(const int32_t* toks, int n, float* logits_all, float* logits_last, float temperature, uint64_t seed);
+  int32_t forward(const int32_t* toks, int n, float* logits_all, float* logits_last, float temperature, uint64_t seed,
+                  TopKOut* topk_out = nullptr, int topk_k = 0);
   std::unique_ptr<Gguf> g_;
   std::unique_ptr<Weights> w_;
   std::unique_ptr<TokenEmbd> te_;
