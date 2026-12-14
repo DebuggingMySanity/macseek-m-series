@@ -1,5 +1,9 @@
 # DeepSeek-V4.1-Flash on Apple Silicon
 
+> **Legacy recipe.** This is the earlier patched-llama.cpp way of running the model. It now lives in
+> `legacy/llama-cpp-recipe/` of [MacSeek](../../README.md), the from-scratch Metal engine at the root of this repo.
+> Everything below still works; run the commands from this folder.
+
 **Run a 551B-parameter mixture-of-experts model that is bigger than your RAM, locally, with 128K context, on a Mac.**
 
 ![Platform](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Apple%20Silicon-lightgrey)
@@ -37,8 +41,8 @@ Quality versus the CPU reference implementation: KLD 0.0028, same top-p 97.45%, 
 ## Quick start
 
 ```bash
-git clone https://github.com/arnavprabhu/deepseek-v4-flash-mac.git
-cd deepseek-v4-flash-mac
+git clone https://github.com/arnavprabhu/MacSeek.git
+cd MacSeek/legacy/llama-cpp-recipe
 
 xcode-select --install            # once, if you have not already
 brew install cmake ninja node

@@ -14,7 +14,7 @@ const SHARD1 = 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00004.gguf';
 
 // Two layouts share this console:
 //  - project: <work>/ui inside the engine project; launch from <work>/bench/config/current_best.json
-//  - app:     <repo>/console inside deepseek-v4-flash-mac; launch through <repo>/scripts/engine.sh (RAM presets)
+//  - app:     <repo>/console inside the recipe folder (legacy/llama-cpp-recipe); launch through <repo>/scripts/engine.sh (RAM presets)
 const LAYOUT = (() => {
   const work = path.resolve(UI, '..');
   const projCfg = process.env.DS41_CONFIG || path.join(work, 'bench', 'config', 'current_best.json');
