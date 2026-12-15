@@ -13,7 +13,7 @@ a 223–233 GB GGUF served from a 64 GB laptop by streaming mixture-of-experts w
 [![API](https://img.shields.io/badge/API-OpenAI--compatible-10a37f)](#chat-server--api)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
-<img src="assets/benchmark.svg" alt="MacSeek vs llama.cpp at 200K context: 7.3x faster prefill, 11.8x faster decode" width="860">
+<img src="assets/benchmark.svg" alt="MacSeek on DeepSeek-V4.1-Flash-1214 (64 GB M5 Pro): 499 tok/s prefill, 26.9 tok/s at 200K depth, up to 44.9 tok/s 0-ULP bit-exact speculative decode" width="860">
 
 </div>
 

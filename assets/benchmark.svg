@@ -1,36 +1,89 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="860" height="340" viewBox="0 0 860 340" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <rect width="860" height="340" rx="14" fill="#0d1117"/>
-  <text x="32" y="44" font-size="20" font-weight="700" fill="#e6edf3">DeepSeek-V4.1-Flash at 200K tokens of context, 64 GB Mac</text>
-  <text x="32" y="68" font-size="13" fill="#8b949e">Same model file (Unsloth UD-IQ1_S GGUF, 233 GB) — stock llama.cpp vs MacSeek</text>
-
-  <!-- legend -->
-  <rect x="560" y="88" width="14" height="14" rx="3" fill="#484f58"/>
-  <text x="580" y="100" font-size="13" fill="#c9d1d9">llama.cpp</text>
-  <rect x="670" y="88" width="14" height="14" rx="3" fill="url(#g)"/>
-  <text x="690" y="100" font-size="13" fill="#c9d1d9">MacSeek</text>
-
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="448" viewBox="0 0 860 448" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <defs>
     <linearGradient id="g" x1="0" x2="1" y1="0" y2="0">
       <stop offset="0" stop-color="#4f8cff"/>
       <stop offset="1" stop-color="#a371f7"/>
     </linearGradient>
+    <linearGradient id="gSpec" x1="0" x2="1" y1="0" y2="0">
+      <stop offset="0" stop-color="#0d9488"/>
+      <stop offset="1" stop-color="#2563eb"/>
+    </linearGradient>
   </defs>
 
-  <!-- Prefill: 57.1 vs 419.1 tok/s, scale 420 -> 560 px -->
-  <text x="32" y="138" font-size="15" font-weight="600" fill="#e6edf3">Prefill, 199K-token prompt</text>
-  <text x="32" y="157" font-size="12" fill="#8b949e">58 min → 8 min</text>
-  <rect x="250" y="126" width="76" height="22" rx="4" fill="#484f58"/>
-  <text x="334" y="142" font-size="13" fill="#c9d1d9">57 tok/s</text>
-  <rect x="250" y="154" width="559" height="22" rx="4" fill="url(#g)"/>
-  <text x="799" y="170" font-size="13" font-weight="700" fill="#ffffff" text-anchor="end">419 tok/s  ·  7.3×</text>
+  <!-- Card background -->
+  <rect width="860" height="448" rx="14" fill="#0d1117"/>
 
-  <!-- Decode: 1.91 vs 22.6 tok/s, scale 23.5 -> 560 px -->
-  <text x="32" y="228" font-size="15" font-weight="600" fill="#e6edf3">Decode at 200K depth</text>
-  <text x="32" y="247" font-size="12" fill="#8b949e">sustained, 3000 tokens</text>
-  <rect x="250" y="216" width="46" height="22" rx="4" fill="#484f58"/>
-  <text x="304" y="232" font-size="13" fill="#c9d1d9">1.9 tok/s</text>
-  <rect x="250" y="244" width="539" height="22" rx="4" fill="url(#g)"/>
-  <text x="779" y="260" font-size="13" font-weight="700" fill="#ffffff" text-anchor="end">22.6 tok/s  ·  11.8×</text>
+  <!-- Header -->
+  <text x="32" y="40" font-size="20" font-weight="700" fill="#e6edf3">DeepSeek-V4.1-Flash-1214 on a 64 GB Mac (Apple M5 Pro)</text>
+  <text x="32" y="62" font-size="12.5" fill="#8b949e">Unsloth UD-IQ1_S GGUF (233 GB) · 45.4 GiB expert arena (41.9% resident) · 0-ULP bit-exact speculative decoding</text>
 
-  <text x="32" y="312" font-size="12" fill="#8b949e">Quality vs the llama.cpp logits: 98.8% top-1 agreement, mean KL 0.002 · 200K needle-in-a-haystack: pass</text>
+  <!-- Legend -->
+  <rect x="412" y="78" width="12" height="12" rx="3" fill="#484f58"/>
+  <text x="430" y="88.5" font-size="12" fill="#c9d1d9">llama.cpp</text>
+  <rect x="506" y="78" width="12" height="12" rx="3" fill="url(#g)"/>
+  <text x="524" y="88.5" font-size="12" fill="#c9d1d9">MacSeek (n=1)</text>
+  <rect x="630" y="78" width="12" height="12" rx="3" fill="url(#gSpec)"/>
+  <text x="648" y="88.5" font-size="12" fill="#c9d1d9">MacSeek --spec 8 (0-ULP)</text>
+
+  <line x1="32" y1="104" x2="810" y2="104" stroke="#21262d" stroke-width="1"/>
+
+  <!-- Section 1: Prefill (scale: 500 tok/s = 560 px -> 1.12 px / tok/s) -->
+  <text x="32" y="138" font-size="15" font-weight="600" fill="#e6edf3">Prefill throughput</text>
+  <text x="32" y="156" font-size="11.5" fill="#8b949e">16K prompt · 4K @ 31K 474</text>
+  <text x="32" y="172" font-size="11.5" fill="#8b949e">4K @ 199K depth 427 tok/s</text>
+
+  <rect x="250" y="122" width="560" height="22" rx="4" fill="#161b22"/>
+  <rect x="250" y="122" width="64" height="22" rx="4" fill="#484f58"/>
+  <text x="322" y="137.5" font-size="12.5" fill="#c9d1d9">57 tok/s (200K avg)</text>
+
+  <rect x="250" y="150" width="560" height="22" rx="4" fill="#161b22"/>
+  <rect x="250" y="150" width="559" height="22" rx="4" fill="url(#g)"/>
+  <text x="260" y="165.5" font-size="12" font-weight="600" fill="#e6edf3">MacSeek 16K</text>
+  <text x="799" y="165.5" font-size="13" font-weight="700" fill="#ffffff" text-anchor="end">499 tok/s  ·  8.7×</text>
+
+  <line x1="32" y1="190" x2="810" y2="190" stroke="#21262d" stroke-width="1"/>
+
+  <!-- Section 2: Decode at 200K depth (shared decode scale: 46.5 tok/s = 560 px -> 12.043 px / tok/s) -->
+  <text x="32" y="226" font-size="15" font-weight="600" fill="#e6edf3">Decode at 200K depth</text>
+  <text x="32" y="244" font-size="11.5" fill="#8b949e">sustained 512 tok · 96.9% hit</text>
+  <text x="32" y="260" font-size="11.5" fill="#8b949e">zero swap growth</text>
+
+  <rect x="250" y="208" width="560" height="20" rx="4" fill="#161b22"/>
+  <rect x="250" y="208" width="23" height="20" rx="4" fill="#484f58"/>
+  <text x="281" y="222.5" font-size="12.5" fill="#c9d1d9">1.9 tok/s</text>
+
+  <rect x="250" y="234" width="560" height="20" rx="4" fill="#161b22"/>
+  <rect x="250" y="234" width="310" height="20" rx="4" fill="url(#g)"/>
+  <text x="260" y="248.5" font-size="11.5" font-weight="600" fill="#e6edf3">n=1 warm</text>
+  <text x="550" y="248.5" font-size="12.5" font-weight="700" fill="#ffffff" text-anchor="end">25.7 tok/s  ·  13.5×</text>
+
+  <rect x="250" y="260" width="560" height="20" rx="4" fill="#161b22"/>
+  <rect x="250" y="260" width="324" height="20" rx="4" fill="url(#gSpec)"/>
+  <text x="260" y="274.5" font-size="11.5" font-weight="600" fill="#e6edf3">--spec 8</text>
+  <text x="564" y="274.5" font-size="12.5" font-weight="700" fill="#ffffff" text-anchor="end">26.9 tok/s  ·  14.1×</text>
+
+  <line x1="32" y1="298" x2="810" y2="298" stroke="#21262d" stroke-width="1"/>
+
+  <!-- Section 3: Live Speculative Decode (same shared decode scale: 46.5 tok/s = 560 px) -->
+  <text x="32" y="334" font-size="15" font-weight="600" fill="#e6edf3">Speculative decode</text>
+  <text x="32" y="352" font-size="11.5" fill="#8b949e">SpecDrafter v6.2 (zero weights)</text>
+  <text x="32" y="368" font-size="11.5" fill="#8b949e">0-ULP bit-exact vs n=1</text>
+
+  <rect x="250" y="316" width="560" height="20" rx="4" fill="#161b22"/>
+  <rect x="250" y="316" width="355" height="20" rx="4" fill="url(#gSpec)"/>
+  <text x="260" y="330.5" font-size="11.5" font-weight="600" fill="#e6edf3">Chat</text>
+  <text x="595" y="330.5" font-size="12.5" font-weight="700" fill="#ffffff" text-anchor="end">29.5 tok/s  ·  1.18×</text>
+
+  <rect x="250" y="342" width="560" height="20" rx="4" fill="#161b22"/>
+  <rect x="250" y="342" width="398" height="20" rx="4" fill="url(#gSpec)"/>
+  <text x="260" y="356.5" font-size="11.5" font-weight="600" fill="#e6edf3">Math</text>
+  <text x="638" y="356.5" font-size="12.5" font-weight="700" fill="#ffffff" text-anchor="end">33.0 tok/s  ·  1.27×</text>
+
+  <rect x="250" y="368" width="560" height="20" rx="4" fill="#161b22"/>
+  <rect x="250" y="368" width="540" height="20" rx="4" fill="url(#gSpec)"/>
+  <text x="260" y="382.5" font-size="11.5" font-weight="600" fill="#e6edf3">CJK / C++</text>
+  <text x="780" y="382.5" font-size="12.5" font-weight="700" fill="#ffffff" text-anchor="end">44.9 / 44.2 tok/s  ·  1.81× (23.5× vs llama.cpp)</text>
+
+  <!-- Footer -->
+  <text x="32" y="422" font-size="11.5" fill="#8b949e">200K needle: PASS (MAPLE-7314-QUARTZ) · Verify oracle: 46.5 tok/s (31K K=6) / 45.4 tok/s (200K K=4) · 23/23 ctest · 0-byte CLI diff</text>
 </svg>
