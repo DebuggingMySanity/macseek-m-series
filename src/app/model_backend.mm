@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <unordered_map>
 
+#include "core/env.hpp"
 #include "core/timer.hpp"
 #include "store/experts.hpp"
 #include "tok/json.hpp"
@@ -16,6 +17,13 @@ using server::GenParams;
 
 ModelBackend::ModelBackend(const tok::Tokenizer& t, std::string id) : tok_(t), id_(std::move(id)) {
   m_ = std::make_unique<ds41::Model>();
+  spec_k_ = std::clamp<int>((int)env_int("MACSEEK_SPEC", 8), 0, 8);
+  if (spec_k_ < 2) spec_k_ = 0;
+  if (spec_k_ >= 2) {
+    m_->warmup_verify(spec_k_);
+    ds41::SpecDrafter::Options so; so.max_k = spec_k_;
+    drafter_ = std::make_unique<ds41::SpecDrafter>(so, &tok_);
+  }
   max_ctx_ = m_->max_pos();
   assistant_id_ = tok_.find_token("<｜Assistant｜>");
   for (int32_t i = 0; i < tok_.n_vocab(); i++)
@@ -231,7 +239,16 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   Timer td;
   Finish fin = Finish::Length;
   int32_t next_gpu_tok = first_tok;
-  for (int i = 0; p.max_tokens < 0 || i < p.max_tokens; i++) {
+  const bool use_spec = gpu_greedy && spec_k_ >= 2 && (bool)drafter_;
+  if (use_spec) {
+    drafter_->reset();
+    if (!prompt.empty()) drafter_->observe(prompt.data(), (int)prompt.size(), false);
+    drafter_->mark_prompt_end();
+  }
+  float last_m = -1.f;
+  int spec_steps = 0;
+  long drafts_acc = 0, drafts_prop = 0;
+  while (p.max_tokens < 0 || (int)gen.size() < p.max_tokens) {
     int32_t t = need_cpu_logits ? sample(lg, p, gen) : next_gpu_tok;
     gen.push_back(t);
     const bool eog = tok_.is_eog(t);
@@ -243,25 +260,77 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     if (!emit(t)) { fin = Finish::Cancelled; break; }
     if (eog) { fin = Finish::Stop; break; }
     if ((int)hist_.size() + 1 >= max_ctx_) { fin = Finish::Length; break; }
-    if (p.max_tokens >= 0 && i + 1 >= p.max_tokens) { fin = Finish::Length; break; }
+    if (p.max_tokens >= 0 && (int)gen.size() >= p.max_tokens) { fin = Finish::Length; break; }
     if (need_cpu_logits) {
       m_->decode(t, lg.data());
+      hist_.push_back(t);
+    } else if (use_spec) {
+      drafter_->observe_one(t, true, last_m);
+      int32_t in_buf[8], out_buf[8];
+      float pred_p[8], out_m[8];
+      int tier = 0;
+      int k = drafter_->propose(t, in_buf, tier, pred_p);
+      k = std::min(k, max_ctx_ - 1 - (int)hist_.size());
+      if (p.max_tokens >= 0) k = std::min(k, p.max_tokens - (int)gen.size());
+      for (int j = 1; j < k; j++) if (tok_.is_eog(in_buf[j])) { k = j; break; }
+      Timer tstep;
+      if (k <= 1) {
+        next_gpu_tok = m_->decode(t);
+        hist_.push_back(t);
+        last_m = m_->last_margin();
+        drafter_->record_step(1, 1, tstep.ms(), 0);
+      } else {
+        float reach[8];
+        reach[0] = 1.0f;
+        for (int j = 1; j < k; j++) reach[j] = reach[j - 1] * pred_p[j];
+        int keep = m_->verify_step(in_buf, k, out_buf, out_m, reach);
+        drafter_->record_step(k, keep, tstep.ms(), tier, pred_p);
+        spec_steps++;
+        drafts_prop += (k - 1);
+        drafts_acc += (keep - 1);
+        for (int j = 0; j < keep; j++) hist_.push_back(in_buf[j]);
+        bool stop_burst = false;
+        for (int j = 0; j < keep - 1; j++) {
+          int32_t atok = out_buf[j];
+          gen.push_back(atok);
+          const bool aeog = tok_.is_eog(atok);
+          {
+            std::lock_guard<std::mutex> g(smu_);
+            gen_n_ = (int)gen.size(); gen_ms_ = td.ms();
+            last_.predicted_n = gen_n_; last_.predicted_ms = gen_ms_;
+          }
+          if (!emit(atok)) { fin = Finish::Cancelled; stop_burst = true; break; }
+          if (aeog) { fin = Finish::Stop; stop_burst = true; break; }
+          if (p.max_tokens >= 0 && (int)gen.size() >= p.max_tokens) { fin = Finish::Length; stop_burst = true; break; }
+          drafter_->observe_one(atok, true, out_m[j]);
+        }
+        if (stop_burst) break;
+        next_gpu_tok = out_buf[keep - 1];
+        last_m = out_m[keep - 1];
+      }
     } else if (gpu_greedy) {
       next_gpu_tok = m_->decode(t);
+      hist_.push_back(t);
     } else if (gpu_gumbel) {
       next_gpu_tok = m_->decode(t, nullptr, (float)p.temperature, rng_());
+      hist_.push_back(t);
     } else {
       m_->decode_topk(t, gpu_k, (float)p.temperature, tk_out);
       next_gpu_tok = sample_from_topk(tk_out);
+      hist_.push_back(t);
     }
-    hist_.push_back(t);
   }
   {
     std::lock_guard<std::mutex> g(smu_);
     last_.predicted_ms = td.ms();
     phase_ = "idle";
   }
-  fprintf(stderr, "serve: generated %zu tokens in %.0f ms (%.2f tok/s)\n", gen.size(), td.ms(), gen.size() / (td.ms() / 1e3));
+  if (spec_steps > 0)
+    fprintf(stderr, "serve: generated %zu tokens in %.0f ms (%.2f tok/s | spec %d steps, drafts %ld/%ld = %.1f%%)\n",
+            gen.size(), td.ms(), gen.size() / (td.ms() / 1e3), spec_steps, drafts_acc, drafts_prop,
+            drafts_prop ? 100.0 * drafts_acc / drafts_prop : 0.0);
+  else
+    fprintf(stderr, "serve: generated %zu tokens in %.0f ms (%.2f tok/s)\n", gen.size(), td.ms(), gen.size() / (td.ms() / 1e3));
   return fin;
 }
 

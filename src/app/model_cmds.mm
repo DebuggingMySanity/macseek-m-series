@@ -329,7 +329,11 @@ int cmd_gen(int argc, char** argv) {
   int n = std::stoi(arg(argc, argv, "-n", "64"));
   float temp = std::stof(arg(argc, argv, "--temp", "0"));
   bool ignore_eos = flag(argc, argv, "--ignore-eos");
+  int spec_k = std::stoi(arg(argc, argv, "--spec", std::to_string((int)ms::env_int("MACSEEK_SPEC", 8)).c_str()));
+  if (temp > 0.f || spec_k < 2) spec_k = 0;
+  if (spec_k > 8) spec_k = 8;
   ms::ds41::Model m;
+  if (spec_k >= 2) m.warmup_verify(spec_k);
   // --state S: continue from a snapshot; the prompt is ids[pos..] (the snapshot holds ids[0..pos))
   std::string st = arg(argc, argv, "--state");
   size_t from = 0;
@@ -338,24 +342,80 @@ int cmd_gen(int argc, char** argv) {
   int32_t tok = m.prefill(ids.data() + from, (int)(ids.size() - from));
   double pf = t.ms() / 1e3;
   fprintf(stderr, "prefill: %zu tokens in %.2f s (%.1f tok/s)\n", ids.size() - from, pf, (ids.size() - from) / pf);
+  std::unique_ptr<ms::ds41::SpecDrafter> drafter;
+  if (spec_k >= 2) {
+    ms::ds41::SpecDrafter::Options so; so.max_k = spec_k;
+    drafter = std::make_unique<ms::ds41::SpecDrafter>(so, tk.get());
+    if (!ids.empty()) drafter->observe(ids.data(), (int)ids.size(), false);
+    drafter->mark_prompt_end();
+  }
   std::string text;
   std::vector<double> win;  // tok/s per 64-token window (sustained-speed check)
   ms::Timer tw;
   ms::tok::StreamDecoder dec(*tk);
   ms::Timer td;
-  int i = 0;
-  for (; i < n; i++) {
-    if (!ignore_eos && tk->is_eog(tok)) break;
-    std::string s = dec.push(tok);
+  int i = 0, spec_steps = 0;
+  long drafts_acc = 0, drafts_prop = 0;
+  float last_m = -1.f;
+  const bool quiet = flag(argc, argv, "--quiet");
+  auto emit_tok = [&](int32_t tk_id) -> bool {
+    if (!ignore_eos && tk->is_eog(tk_id)) return false;
+    std::string s = dec.push(tk_id);
     text += s;
-    if (!flag(argc, argv, "--quiet")) { fwrite(s.data(), 1, s.size(), stdout); fflush(stdout); }
-    tok = m.decode(tok, nullptr, temp, 1234 + i);
-    if ((i + 1) % 64 == 0) { win.push_back(64 / (tw.ms() / 1e3)); tw.reset(); }
+    if (!quiet) { fwrite(s.data(), 1, s.size(), stdout); fflush(stdout); }
+    i++;
+    if (i % 64 == 0) { win.push_back(64 / (tw.ms() / 1e3)); tw.reset(); }
+    return true;
+  };
+  while (i < n) {
+    if (!emit_tok(tok)) break;
+    if (i >= n) break;
+    if (!drafter) {
+      tok = m.decode(tok, nullptr, temp, 1234 + i);
+      continue;
+    }
+    drafter->observe_one(tok, true, last_m);
+    int32_t in_buf[8], out_buf[8];
+    float pred_p[8], out_m[8];
+    int tier = 0;
+    int k = drafter->propose(tok, in_buf, tier, pred_p);
+    k = std::min(k, n - i);
+    if (!ignore_eos) {
+      for (int j = 1; j < k; j++) if (tk->is_eog(in_buf[j])) { k = j; break; }
+    }
+    ms::Timer tstep;
+    if (k <= 1) {
+      tok = m.decode(tok);
+      last_m = m.last_margin();
+      drafter->record_step(1, 1, tstep.ms(), 0);
+    } else {
+      float reach[8];
+      reach[0] = 1.0f;
+      for (int j = 1; j < k; j++) reach[j] = reach[j - 1] * pred_p[j];
+      int keep = m.verify_step(in_buf, k, out_buf, out_m, reach);
+      drafter->record_step(k, keep, tstep.ms(), tier, pred_p);
+      spec_steps++;
+      drafts_prop += (k - 1);
+      drafts_acc += (keep - 1);
+      bool stopped = false;
+      for (int j = 0; j < keep - 1 && i < n; j++) {
+        if (!emit_tok(out_buf[j])) { stopped = true; break; }
+        drafter->observe_one(out_buf[j], true, out_m[j]);
+      }
+      if (stopped) break;
+      tok = out_buf[keep - 1];
+      last_m = out_m[keep - 1];
+    }
   }
   std::string s = dec.flush(); text += s;
-  if (!flag(argc, argv, "--quiet")) fwrite(s.data(), 1, s.size(), stdout);
+  if (!quiet) fwrite(s.data(), 1, s.size(), stdout);
   printf("\n");
-  fprintf(stderr, "decode: %d tokens, %.2f tok/s\n", i, i / (td.ms() / 1e3));
+  if (spec_steps > 0)
+    fprintf(stderr, "decode: %d tokens, %.2f tok/s (spec K=%d, %d steps, drafts %ld/%ld = %.1f%%)\n",
+            i, i / (td.ms() / 1e3), spec_k, spec_steps, drafts_acc, drafts_prop,
+            drafts_prop ? 100.0 * drafts_acc / drafts_prop : 0.0);
+  else
+    fprintf(stderr, "decode: %d tokens, %.2f tok/s\n", i, i / (td.ms() / 1e3));
   if (!win.empty()) {
     std::string w; for (size_t k = 0; k < win.size(); k++) { char b[32]; snprintf(b, sizeof b, "%s%.2f", k ? "," : "", win[k]); w += b; }
     fprintf(stderr, "decode windows (tok/s per 64): %s\n", w.c_str());

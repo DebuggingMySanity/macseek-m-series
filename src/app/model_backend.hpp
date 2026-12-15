@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "model/ds41.hpp"
+#include "model/spec_drafter.hpp"
 #include "server/http.hpp"
 #include "tok/tokenizer.hpp"
 
@@ -30,6 +31,8 @@ class ModelBackend : public server::Backend {
   const tok::Tokenizer& tok_;
   std::string id_;
   std::unique_ptr<ds41::Model> m_;
+  std::unique_ptr<ds41::SpecDrafter> drafter_;
+  int spec_k_ = 0;
   int max_ctx_ = 0;
   std::vector<int32_t> hist_;                // tokens in the live sequence state
   std::shared_ptr<ds41::MemState> snap_;     // state right after the last prompt's prefill
