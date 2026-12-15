@@ -707,7 +707,7 @@ kernel void attn_idx_score_dec2_n(device half* Qi [[buffer(0)]], device const fl
                                   constant AttnIdxDec2NArgs& a [[buffer(6)]],
                                   uint tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
   threadgroup half Kg[64 * ATTN_ID];
-  threadgroup float T[ATTN_IH * 64];
+  threadgroup float T[ATTN_IH * 65];
   auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Qi, dextents<int32_t, 2>(ATTN_ID, a.qrows));
   auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Kg, dextents<int32_t, 2>(ATTN_ID, 64));
   constexpr auto desc = matmul2d_descriptor(ATTN_IH, 64, ATTN_ID, false, true, false);
@@ -735,13 +735,13 @@ kernel void attn_idx_score_dec2_n(device half* Qi [[buffer(0)]], device const fl
       for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
           auto id = cT.get_multidimensional_index(i);
-          T[id[1] * 64 + id[0]] = max(cT[i], 0.0f) * wq_q[id[1]];
+          T[id[1] * 65 + id[0]] = max(cT[i], 0.0f) * wq_q[id[1]];
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (t < 64) {
         float s = 0;
-        for (int h = 0; h < ATTN_IH; h++) s += T[h * 64 + t];
+        for (int h = 0; h < ATTN_IH; h++) s += T[h * 65 + t];
         const int key = k0 + t;
         const int len_q = (a.start + q + 1) / a.ratio;
         const bool valid = key < len_q;
@@ -1202,7 +1202,15 @@ kernel void attn_idx_score_dec2_list(device const float* qraw [[buffer(0)]], dev
       const bool valid = blk >= 0 && pos < a.len;
       float sc = valid ? s : -INFINITY;
       if (v < a.nvirt) scores[v] = sc;
-      if (valid) atomic_fetch_add_explicit(&hist[attn_fkey(sc) >> 20], 1u, memory_order_relaxed);
+      const uint bin = attn_fkey(sc) >> 20;
+      const bool is_z = valid && (sc == 0.0f);
+      const uint zmask = uint(simd_vote::vote_t(simd_ballot(is_z)));
+      if (is_z) {
+        if (uint(t & 31) == ctz(zmask))
+          atomic_fetch_add_explicit(&hist[bin], popcount(zmask), memory_order_relaxed);
+      } else if (valid) {
+        atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }

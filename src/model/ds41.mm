@@ -121,7 +121,7 @@ struct Model::Impl {
     bool init = false;
     Buffer h, h2, x, sub, mixA, mixF;
     Buffer qa, qrn, q, kv, ckv[4], cgate[4], iq, iw, aout, oa;
-    Buffer rids, rw, plog, ekv[2], edeq;
+    Buffer rids, rw, plog, plog2, ekv[2], edeq;
     Buffer kv_stage;     // half [40][8][512]
     Buffer moe_scratch;  // float [8 * 7 * 2304]
     Buffer ptr_tbl;      // [40] x 4096 B (each: n*6 QDecPtr = 1152 B max)
@@ -1152,6 +1152,14 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       // CPU routing tables, experts processed in groups that fit the cache
       Timer troute;
       const float* rw = (const float*)P.rw.cpu();
+      if (l == 0) {
+        for (int t = 0; t < n; t++) {
+          if ((uint32_t)toks[t] >= P.l0_tab.size()) continue;
+          auto& ent = P.l0_tab[(uint32_t)toks[t]];
+          ent.tok = toks[t];
+          for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)ids[t * 6 + k];
+        }
+      }
       std::vector<std::vector<int>> toks_of(384);
       for (int t = 0; t < n; t++) for (int k = 0; k < 6; k++) toks_of[ids[t * 6 + k]].push_back(t * 6 + k);
       std::vector<int> used;
@@ -1345,6 +1353,7 @@ void Model::warmup_verify(int max_k) {
     V.rids = AV(M * 6ull * 4, "v.rids");
     V.rw = AV(M * 6ull * 4, "v.rw");
     V.plog = AV(M * 384ull * 4, "v.plog");
+    V.plog2 = AV(M * 384ull * 4, "v.plog2");
     V.ekv[0] = AV(M * 25600ull * 4, "v.ekv0");
     V.ekv[1] = AV(M * 25600ull * 4, "v.ekv1");
     V.edeq = AV(M * 24ull * 256 * 4, "v.edeq");
@@ -1426,6 +1435,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     V.rids = AV(M * 6ull * 4, "v.rids");
     V.rw = AV(M * 6ull * 4, "v.rw");
     V.plog = AV(M * 384ull * 4, "v.plog");
+    V.plog2 = AV(M * 384ull * 4, "v.plog2");
     V.ekv[0] = AV(M * 25600ull * 4, "v.ekv0");
     V.ekv[1] = AV(M * 25600ull * 4, "v.ekv1");
     V.edeq = AV(M * 24ull * 256 * 4, "v.edeq");
@@ -1487,6 +1497,8 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   static const float pred_bias_alpha = (float)env_f("MACSEEK_PRED_BIAS_ALPHA", 0.15);
   static const bool pf_cancel = env_int("MACSEEK_PF_CANCEL", 1) != 0;
   static const bool l0_pred_on = env_int("MACSEEK_L0_PRED", 1) != 0;
+  static const bool verify_pred_d2 = env_int("MACSEEK_VERIFY_PRED_D2", 1) != 0;
+  static const int verify_pred_k2 = (int)env_int("MACSEEK_VERIFY_PRED_K2", 4);
   static const bool two_phase = env_int("MACSEEK_VERIFY_TWOPHASE", 1) != 0;
   static const bool vprof = env_int("MACSEEK_VERIFY_PROF", 0) != 0;
 
@@ -1795,6 +1807,10 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
         const W& pg = P.pred_w[l + 1];
         // Prefetch-only Q8_0 router (never affects output): q_mvn (ks=1) beats ks=16 virtual-ks by ~0.5 ms/step.
         q::encode_matvec_n(e, pg.t, pg.b, pg.rows, pg.cols, V.x, V.plog, n);
+        if (verify_pred_d2 && l + 2 < cfg_.n_layers) {
+          const W& pg2 = P.pred_w[l + 2];
+          q::encode_matvec_n(e, pg2.t, pg2.b, pg2.rows, pg2.cols, V.x, V.plog2, n);
+        }
       }
     }
 
@@ -1909,6 +1925,35 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     }
     const int max_pf = std::min(cand_cnt, 8 + 2 * n);
     if (max_pf > 0) cache_->prefetch(l + 1, cand_ids, max_pf);
+    if (verify_pred_d2 && l + 2 < cfg_.n_layers) {
+      const float* bias2 = (const float*)P.L[l + 2].bias.b.cpu();
+      uint8_t v2[384] = {};
+      float bs2[384];
+      int c2[64], cc2 = 0;
+      for (int t = 0; t < n; t++) {
+        if (t > 0 && draft_reach && draft_reach[t] < pf_reach_min) continue;
+        const int kp = std::min(verify_pred_k2, 6);
+        const float* lg2 = (const float*)V.plog2.cpu() + (size_t)t * 384;
+        std::pair<float, int> sc[384];
+        for (int x = 0; x < 384; x++) {
+          float v = lg2[x];
+          float sp = v > 20.f ? v : std::log1p(std::exp(v));
+          sc[x] = {std::sqrt(sp) + bias2[x], x};
+        }
+        std::partial_sort(sc, sc + kp, sc + 384, [](auto& a, auto& b) { return a.first > b.first; });
+        for (int r = 0; r < kp; r++) {
+          int id = sc[r].second;
+          if (v2[id] == 0) { bs2[id] = sc[r].first; c2[cc2++] = id; }
+          else if (sc[r].first > bs2[id]) bs2[id] = sc[r].first;
+          v2[id]++;
+        }
+      }
+      if (cc2 > 1) {
+        std::sort(c2, c2 + cc2, [&](int a, int b) { return v2[a] != v2[b] ? v2[a] > v2[b] : bs2[a] > bs2[b]; });
+      }
+      const int max_pf2 = std::min(cc2, verify_pred_k2 + n);
+      if (max_pf2 > 0) cache_->prefetch(l + 2, c2, max_pf2);
+    }
   };
 
   for (int l = 0; l < cfg_.n_layers; l++) {
