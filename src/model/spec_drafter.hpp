@@ -74,9 +74,11 @@ class SpecDrafter {
     prev_was_opener_ = false;
     prev_was_dedent_ = false;
     line_has_code_ = false;
+    cur_indent_ = 0;
     last_non_ws_ = 0;
     last_indent_tok_ = -1;
     last_open_indent_tok_ = -1;
+    for (int i = 0; i < 8; i++) last_tier_of_[i] = 0;
     reset_stats();
   }
 
@@ -151,14 +153,12 @@ class SpecDrafter {
           }
         }
         if (o_.use_indent) {
-          if (at_line_start_) {
+          if (at_line_start_ && cur_indent_ == 0) {
             if (is_pure_spaces(pc)) {
               if (prev_was_opener_) last_open_indent_tok_ = tok;
               last_indent_tok_ = tok;
-              at_line_start_ = false;
-            } else if (pc[0] != '\n') {
+            } else if (pc[0] != '\n' && pc[0] != ' ') {
               last_indent_tok_ = -1;
-              at_line_start_ = false;
             }
           }
           if (!line_has_code_ && !is_pure_spaces(pc) && pc[0] != '\n') {
@@ -168,11 +168,16 @@ class SpecDrafter {
           }
           for (char c : pc) {
             if (c == '\n') {
-              prev_was_opener_ = (last_non_ws_ == ':' || last_non_ws_ == '{');
+              prev_was_opener_ = (last_non_ws_ == ':' || last_non_ws_ == '{' ||
+                                  last_non_ws_ == '[' || last_non_ws_ == '(');
+              cur_indent_ = 0;
               at_line_start_ = true;
               line_has_code_ = false;
-            } else if (c != ' ' && c != '\t' && c != '\r') {
-              last_non_ws_ = c;
+            } else if (c == ' ' && at_line_start_) {
+              cur_indent_++;
+            } else if (c != '\t' && c != '\r') {
+              at_line_start_ = false;
+              if (c != ' ') last_non_ws_ = c;
             }
           }
         }
@@ -210,6 +215,7 @@ class SpecDrafter {
 
     int32_t cand[8];
     float cp[8];
+    int tier_of[8] = {};
     cand[0] = cur_tok;
     cp[0] = 1.0f;
     int max_len = 1;
@@ -398,8 +404,8 @@ class SpecDrafter {
       }
     }
 
-    // 1d) Tier 8: Structural Line-Indentation Carry-Over (right after '\n' in Python/JSON/C++)!
-    if (o_.use_indent && tok_ && max_len == 1 && at_line_start_ && !prev_was_dedent_) {
+    // 1d) Tier 8: Structural Line-Indentation Carry-Over (right after '\n' with 0 spaces emitted so far!)
+    if (o_.use_indent && tok_ && max_len == 1 && at_line_start_ && cur_indent_ == 0 && !prev_was_dedent_) {
       int32_t ind_tok = -1;
       float p_ind = 0.f;
       if (prev_was_opener_ && last_open_indent_tok_ >= 0) {
@@ -412,10 +418,12 @@ class SpecDrafter {
       if (ind_tok >= 0) {
         cand[1] = ind_tok;
         cp[1] = std::clamp(p_ind * cal_factor(8), 0.08f, 0.90f);
+        tier_of[1] = 8;
         max_len = 2;
         tier_used = 8;
       }
     }
+    for (int i = 1; i < max_len; i++) if (tier_of[i] == 0) tier_of[i] = tier_used;
 
     // 2) Extend or initialize with Smooth Margin-Tagged Top-4 Trigram / Bigram / Ident-Subword PPM backoff!
     if (max_len < o_.max_k) {
@@ -505,6 +513,7 @@ class SpecDrafter {
         const float p_cal = std::clamp(p_raw * cal_factor(tr), 0.02f, 0.94f);
         cand[max_len] = nxt;
         cp[max_len] = p_cal;
+        tier_of[max_len] = tr;
         if (tier_used == 0) tier_used = tr;
         prev2 = prev1;
         prev1 = nxt;
@@ -537,11 +546,12 @@ class SpecDrafter {
     for (int i = 0; i < best_k; i++) {
       out_toks[i] = cand[i];
       if (out_p) out_p[i] = cp[i];
+      last_tier_of_[i] = tier_of[i];
     }
     return best_k;
   }
 
-  // Record live step timing, per-tier calibration feedback, and advance/expire the resync cursor.
+  // Record live step timing, per-position tier calibration feedback, and advance/expire the resync cursor.
   void record_step(int k, int keep, double step_ms, int tier_used, const float* pred_p = nullptr) {
     if (last_prop_pos_ >= 0 && (tier_used == 1 || tier_used == 2 || tier_used == 5)) {
       if (keep >= 2) {
@@ -569,16 +579,21 @@ class SpecDrafter {
       }
       k_seen_[k]++;
     }
-    if (k <= 1 || tier_used < 1 || tier_used >= kNumTiers) return;
+    if (k <= 1) return;
     const int props = k - 1;
     const int hits = keep - 1;
-    tier_props_[tier_used] += props;
-    tier_hits_[tier_used] += hits;
     const int reached = std::min(props, hits + 1);
-    float p_sum = 0.f;
-    for (int j = 1; j <= reached; j++) p_sum += pred_p ? pred_p[j] : 0.45f;
-    tier_pred_sum_[tier_used] = 0.92f * tier_pred_sum_[tier_used] + p_sum;
-    tier_hit_sum_[tier_used] = 0.92f * tier_hit_sum_[tier_used] + (float)hits;
+    for (int j = 1; j <= props; j++) {
+      int tr = (last_tier_of_[j] >= 1 && last_tier_of_[j] < kNumTiers) ? last_tier_of_[j] : tier_used;
+      if (tr < 1 || tr >= kNumTiers) continue;
+      tier_props_[tr]++;
+      if (j <= hits) tier_hits_[tr]++;
+      if (j <= reached) {
+        const float pj = pred_p ? pred_p[j] : 0.45f;
+        tier_pred_sum_[tr] = 0.92f * tier_pred_sum_[tr] + pj;
+        tier_hit_sum_[tr] = 0.92f * tier_hit_sum_[tr] + (j <= hits ? 1.0f : 0.0f);
+      }
+    }
   }
 
   void record_c2_check(int32_t true_next) {
@@ -725,9 +740,11 @@ class SpecDrafter {
   bool prev_was_opener_ = false;
   bool prev_was_dedent_ = false;
   bool line_has_code_ = false;
+  int cur_indent_ = 0;
   char last_non_ws_ = 0;
   int32_t last_indent_tok_ = -1;
   int32_t last_open_indent_tok_ = -1;
+  mutable int last_tier_of_[8] = {};
   int prompt_end_ = 0;
   int prompt_byte_end_ = 0;
   int cursor_pos_ = -1;
