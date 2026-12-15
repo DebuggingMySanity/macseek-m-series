@@ -1218,7 +1218,7 @@ kernel void attn_idx_score_dec2_list(device const float* qraw [[buffer(0)]], dev
 
 // ---- Wave 10C: Batched candidate-list verify indexer (layers 24, 28, 32, 36) ----
 // 1-TG union of n <= 8 sorted cand_list[q][0..2047] -> sorted ulist[0..ucount) + per-block 8-bit membership mask utmask.
-struct AttnDecUnionArgs { int n, mask_words, cap; };
+struct AttnDecUnionArgs { int n, mask_words, cap, tpt, per_tg; };
 kernel void attn_dec_cand_union_n(device const int* cand_list [[buffer(0)]],
                                   device atomic_uint* cand_mask [[buffer(1)]],
                                   device int* ulist [[buffer(2)]], device uchar* utmask [[buffer(3)]],
@@ -1261,7 +1261,15 @@ kernel void attn_dec_cand_union_n(device const int* cand_list [[buffer(0)]],
     }
     base += int(tot);
   }
-  if (tid == 0) ucount[0] = min(base, a.cap);
+  if (tid == 0) {
+    const int uc = min(base, a.cap);
+    const int nvirt = uc * 8;
+    const int tiles = (nvirt + 63) / 64;
+    ucount[0] = uc;
+    // Indirect grid args at byte offsets 16 (dec2_list_n) and 32 (compact_u):
+    ucount[4] = (tiles + a.tpt - 1) / a.tpt; ucount[5] = 1; ucount[6] = 1;
+    ucount[8] = (nvirt + a.per_tg - 1) / a.per_tg; ucount[9] = a.n; ucount[10] = 1;
+  }
 }
 
 // Batched candidate-list scorer: gathers each 64-key tile of the sorted block union ONCE into Kg for all n tokens!
@@ -1300,7 +1308,14 @@ kernel void attn_idx_score_dec2_list_n(device half* Qi [[buffer(0)]], device con
     const int blk_t = (t < 64 && v_t < nvirt) ? ulist[v_t >> 3] : -1;
     const uchar tm_t = (t < 64 && v_t < nvirt) ? utmask[v_t >> 3] : 0;
     const int pos_t = blk_t * 8 + (int(t) & 7);
+    uchar tile_qmask = 0;
+    const int b0 = k0 >> 3, nblks = ucount[0];
+    for (int bi = 0; bi < 8; bi++) if (b0 + bi < nblks) tile_qmask |= utmask[b0 + bi];
     for (int q = 0; q < a.n; q++) {
+      if (((tile_qmask >> q) & 1u) == 0u) {
+        if (t < 64 && v_t < nvirt) scores[(size_t)q * a.sc_stride + v_t] = -INFINITY;
+        continue;
+      }
       auto mA = tA.template slice<ATTN_ID, ATTN_IH>(0, q * ATTN_IH);
       auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(tB), float>();
       for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;

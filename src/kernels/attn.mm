@@ -19,7 +19,7 @@ struct IdxDecArgs { int pos, len, nvirt, list_mode, actq, tiles_per_tg, cand_src
 struct TopkArgs { int n, k, list_mode; };
 struct IdxDec2Args { int pos, len, nvirt, actq, tiles_per_tg, cand_src, krows; };
 struct IdxDec2NArgs { int start, n, ratio, nvirt, tiles_per_tg, cand_src, krows, qrows, sc_stride, bsc_stride; };
-struct DecUnionArgs { int n, mask_words, cap; };
+struct DecUnionArgs { int n, mask_words, cap, tpt, per_tg; };
 struct CompactUArgs { int k, cap, per_tg, sc_stride, cand_stride; };
 struct FinalUArgs { int k, sc_stride, cand_stride; };
 struct CompactArgs { int n, k, cap, per_tg; };
@@ -160,7 +160,7 @@ void init(State& s, const Options& o) {
     d.release(qa); d.release(kb); d.release(r);
   }
   s.ulist = AS(std::max<size_t>((size_t)(nq2 / 2) * kUnionCap * 4, (size_t)16384 * 5 + 256), "attn.ulist");
-  s.ucount = AS((size_t)(nq2 / 2) * 4, "attn.ucount");
+  s.ucount = AS(std::max<size_t>((size_t)(nq2 / 2) * 4, 64), "attn.ucount");
   s.dec_cnt = d.alloc(8 * 64, "attn.dec_cnt");
 }
 
@@ -347,8 +347,10 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
       e.set_buffer(0, iq); e.set_buffer(1, iw); e.set_buffer(2, tab_of(s, L));
       e.set_buffer(3, s.Qi); e.set_buffer(4, s.wq); e.set_value(5, qa);
       e.dispatch_groups(n, 1, 1, 128);
+      const int tpt = (int)env_int("MACSEEK_VERIFY_LIST_TPT", 4);
+      const int per_tg = 4096;
       if (L == 24) {
-        DecUnionArgs ua{n, (nblocks_max + 31) / 32, cap};
+        DecUnionArgs ua{n, (nblocks_max + 31) / 32, cap, tpt, per_tg};
         e.set_pipeline(p_union_n);
         e.set_buffer(0, s.cand_list); e.set_buffer(1, s.cand_mask);
         e.set_buffer(2, s.ulist); e.set_buffer(3, utmask);
@@ -357,8 +359,6 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
       }
       e.barrier();
       const int nvirt_cap = cap * kCandBS;
-      const int tpt = (int)env_int("MACSEEK_VERIFY_LIST_TPT", 4);
-      const int tiles = (nvirt_cap + 63) / 64;
       const int nq2 = std::max(8, (s.opt.max_chunk + 1) / 2 * 2);
       IdxDec2NArgs a{start, n, r, nvirt_cap, tpt, 0, s.cap[sl] + kRowPad, nq2 * kIH,
                      (int)(sc_stride / 4), (int)(bsc_stride / 4)};
@@ -366,15 +366,14 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
       e.set_buffer(0, s.Qi); e.set_buffer(1, s.wq); e.set_buffer(2, s.ikey[sl]);
       e.set_buffer(3, s.dec_scores); e.set_buffer(4, s.ulist); e.set_buffer(5, utmask);
       e.set_buffer(6, s.ucount); e.set_buffer(7, s.dec_hist); e.set_value(8, a);
-      e.dispatch_groups((tiles + tpt - 1) / tpt, 1, 1, 128);
+      e.dispatch_indirect(s.ucount, 16, 128);
       e.barrier();
-      const int per_tg = 4096;
       CompactUArgs cu{kTopk, s.opt.dec_cand_cap, per_tg, (int)(sc_stride / 4), 2 * s.opt.dec_cand_cap};
       e.set_pipeline(p_comp_u);
       e.set_buffer(0, s.dec_scores); e.set_buffer(1, s.dec_hist);
       e.set_buffer(2, s.dec_ctl); e.set_buffer(3, s.dec_sel);
       e.set_buffer(4, s.dec_cand); e.set_buffer(5, s.ucount); e.set_value(6, cu);
-      e.dispatch_groups((nvirt_cap + per_tg - 1) / per_tg, n, 1, 256);
+      e.dispatch_indirect(s.ucount, 32, 256);
       e.barrier();
       FinalUArgs fu{kTopk, (int)(sc_stride / 4), 2 * s.opt.dec_cand_cap};
       e.set_pipeline(p_fin_u);
