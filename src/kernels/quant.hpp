@@ -34,6 +34,11 @@ void encode_matvec(Enc& e, QType t, const Buffer& W, int rows, int cols, const B
 void encode_matvec_n(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X, const Buffer& Y, int n,
                      bool accumulate = false, int groups = 1);
 
+// Exact multi-token decode matvec (n in 1..8): bit-identical to n sequential encode_matvec calls (same Q::dot & ks
+// reduction order), reading quantized weight blocks once into L1 across all n tokens. Types: F32 F16 BF16 Q8_0 Q5_K Q6_K.
+void encode_matvec_exact_n(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X, const Buffer& Y, int n,
+                           bool accumulate = false, int groups = 1);
+
 // Prefill: Y[n x rows] (+)= X[n x cols] . W^T for n >= 32 (any n works). Weight tiles are dequantized to half in
 // threadgroup memory and multiplied with the Metal 4 tensor API (MPP matmul2d, F32 accumulate). The tensor units need
 // half activations: encode_matmul converts X into an internal module-owned scratch (barrier before + after);
@@ -84,6 +89,22 @@ void encode_moe_decode_table(Enc& e, const MoeDecodeArgs& a, const Buffer& table
 // SharedGu / Shared / SharedDown never read `table`.
 enum class MoePart { All, SharedGu, AfterSharedGu, Shared, Routed, SharedDown };
 void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& table, MoePart part);
+
+// Exact multi-token MoE verify (n in 1..8, bit-identical to n sequential decode calls).
+// UniqueGu descriptor filled by CPU per layer after routing (56 bytes, matches quant_moe.metal QDecUniqueGu).
+struct UniqueGuDesc {
+  uint64_t g, u;
+  uint32_t n_uses;
+  uint32_t tk[8];   // (t << 4) | k
+  uint32_t pad;
+};
+size_t moe_verify_scratch_bytes(int max_n);   // float[(max_n * 6 + max_n) * kExpertInter]
+// Shared expert for n tokens: 1x DRAM weight read, bit-identical to n calls of SharedGu/SharedDown.
+// h_s is at scratch + max_n_routed_offset (specifically scratch + n * 6 * kExpertInter * 4).
+void encode_moe_verify_shared(Enc& e, const MoeDecodeArgs& a, int n, bool do_gu, bool do_down);
+// Routed experts for n tokens: deduplicated gate/up via uniq_table[6*n] (entries with n_uses==0 skipped) +
+// 2D-grid down via ptr_table[n*6] ({g,u,d} per (t,k)). Bit-identical to n calls of Routed.
+void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq_table, const Buffer& ptr_table, int n);
 
 // Prefill MoE (grouped GEMM over experts, tensor API). Routing is given in expert-sorted order: routed expert j
 // (0..n_exp-1, any subset of the layer's experts) owns entries [offs[j], offs[j+1]) of tok[] (token row in X) and

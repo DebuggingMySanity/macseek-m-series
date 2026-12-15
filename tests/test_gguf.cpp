@@ -38,7 +38,7 @@ int main() {
   CHECK(g.alignment() == 32, "align");
 
   // tensor table vs docs/tensors.txt (exact types/offsets for 1017 UD-IQ1_S; exact names & shapes for all DS4.1 builds)
-  const bool is_1017_ud = path.find("UD-IQ1_S") != std::string::npos;
+  const bool is_1017_ud = path.find("1017") != std::string::npos && path.find("UD-IQ1_S") != std::string::npos;
   std::ifstream in(repo_root() + "/docs/tensors.txt");
   CHECK(in.good(), "docs/tensors.txt missing");
   std::string line; size_t n = 0, ok = 0;

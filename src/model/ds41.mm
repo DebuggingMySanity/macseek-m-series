@@ -116,6 +116,20 @@ struct Model::Impl {
   } pred_adapt;
   struct L0Entry { int32_t tok = -1; int16_t ids[6] = {}; };
   std::vector<L0Entry> l0_tab;
+  // Lazy scratch buffers for bit-exact speculative verify_step (n <= 8, ~8.5 MB total).
+  struct VerifyBufs {
+    bool init = false;
+    Buffer h, h2, x, sub, mixA, mixF;
+    Buffer qa, qrn, q, kv, ckv[4], cgate[4], iq, iw, aout, oa;
+    Buffer rids, rw, plog, ekv[2], edeq;
+    Buffer kv_stage;     // half [40][8][512]
+    Buffer moe_scratch;  // float [8 * 7 * 2304]
+    Buffer ptr_tbl;      // [40] x 4096 B (each: n*6 QDecPtr = 1152 B max)
+    Buffer uniq_tbl;     // [40] x 4096 B (each: n*6 UniqueGuDesc = 2688 B max)
+    Buffer logits;       // float [8][vocab]
+    Buffer arg, arg_val; // uint32 [8], float [8]
+    std::vector<char> cst_bak[4];
+  } vbuf;
 };
 
 static W wt(const Weights& w, const std::string& name) {
@@ -189,7 +203,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     }
     if (all_bf16) {
       Buffer all = d.alloc(n_el * 2 * (size_t)cfg_.n_layers, "gate_inp_bf16");
-      for (int l = 0; l < cfg_.n_layers; l++) {
+  for (int l = 0; l < cfg_.n_layers; l++) {
         const uint32_t* src = (const uint32_t*)P.L[l].gate_inp.b.cpu();
         uint16_t* dst = (uint16_t*)all.cpu() + (size_t)l * n_el;
         for (size_t i = 0; i < n_el; i++) dst[i] = (uint16_t)(src[i] >> 16);
@@ -202,7 +216,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     const size_t rb = (size_t)nb * 34;
     Buffer all = d.alloc(rb * R * cfg_.n_layers, "pred_w");
     P.pred_w.resize(cfg_.n_layers);
-    for (int l = 0; l < cfg_.n_layers; l++) {
+  for (int l = 0; l < cfg_.n_layers; l++) {
       const float* src = (const float*)P.L[l].gate_inp.b.cpu();
       uint8_t* dst = (uint8_t*)all.cpu() + (size_t)l * rb * R;
       for (int r = 0; r < R; r++)
@@ -796,7 +810,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       e->set_value(2, cnt); e->dispatch_threads(cnt, 1, 1, 256); e->barrier();
     };
     auto encode_dmod_layers = [&](Enc& E, DecCtx& dc, int pos_val, uint64_t b0_val, uint64_t ev_eng_val, const Buffer& erow_dec) {
-      for (int l = 0; l < cfg_.n_layers; l++) {
+  for (int l = 0; l < cfg_.n_layers; l++) {
         if (dec_engram_overlap && l == cfg_.engram_layers[0]) {
           [ce_of(E) updateFence:f_eng];
           E.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:eng_ev value:ev_eng_val]; });
@@ -817,7 +831,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     } else if (use_dmod && !dbg_path) {
       encode_dmod_layers(*e, dctx, start, b0, ev_eng, P.erow.sub(0, 2 * 24 * eng_rb));
     } else {
-      for (int l = 0; l < cfg_.n_layers; l++) {
+  for (int l = 0; l < cfg_.n_layers; l++) {
         LayerW& L = P.L[l];
         if (dec_engram_overlap && l == cfg_.engram_layers[0]) {
           [ce_of(*e) updateFence:f_eng];
@@ -888,7 +902,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     }
     std::vector<ExpertLease> leases;
     leases.reserve(cfg_.n_layers);
-    for (int l = 0; l < cfg_.n_layers; l++) {
+  for (int l = 0; l < cfg_.n_layers; l++) {
       Timer tw;
       while (rdy.signaledValue < b0 + 1 + l) { }
       wait_ms += tw.ms();
@@ -993,7 +1007,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       return E;
     };
     std::unique_ptr<Enc> att = make_att(0);
-    for (int l = 0; l < cfg_.n_layers; l++) {
+  for (int l = 0; l < cfg_.n_layers; l++) {
       LayerW& L = P.L[l];
       auto moe = std::make_unique<Enc>(false);
       moe->enqueue();
@@ -1260,6 +1274,631 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
               (st1.bytes_read - st0.bytes_read) / 1e9, experts_used, groups_run);
   }
   return next;
+}
+
+// ---------------------------------------------------------------- bit-exact speculative verify ----
+int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks) {
+  if (n <= 1) {
+    out_toks[0] = decode(toks[0]);
+    return 1;
+  }
+  if (n > 8) n = 8;
+  auto& P = *p_;
+  auto& V = P.vbuf;
+  P.pre.clear();
+  if (pinned_ > 0) { cache_->unpin_resident(); pinned_ = 0; }
+  if (pos_ + n > P.ast.opt.max_pos) {
+    fprintf(stderr, "macseek: verify_step pos %d + n %d > max_pos %d\n", pos_, n, P.ast.opt.max_pos);
+    abort();
+  }
+  if (!V.init) {
+    auto& d = Device::get();
+    auto AV = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, true); };
+    constexpr int M = 8;
+    V.h = AV(M * 20480ull * 4, "v.h");
+    V.h2 = AV(M * 20480ull * 4, "v.h2");
+    V.x = AV(M * 5120ull * 4, "v.x");
+    V.sub = AV(M * 5120ull * 4, "v.sub");
+    V.mixA = AV(M * 24ull * 4, "v.mixA");
+    V.mixF = AV(M * 24ull * 4, "v.mixF");
+    V.qa = AV(M * 1280ull * 4, "v.qa");
+    V.qrn = AV(M * 1280ull * 4, "v.qrn");
+    V.q = AV(M * 32768ull * 4, "v.q");
+    V.kv = AV(M * 512ull * 4, "v.kv");
+    for (int i = 0; i < 4; i++) {
+      V.ckv[i] = AV(M * 512ull * 4, "v.ckv");
+      V.cgate[i] = AV(M * 512ull * 4, "v.cgate");
+      V.cst_bak[i].resize(P.ast.cst[i].size);
+    }
+    V.iq = AV(M * 4096ull * 4, "v.iq");
+    V.iw = AV(M * 32ull * 4, "v.iw");
+    V.aout = AV(M * 32768ull * 4, "v.aout");
+    V.oa = AV(M * 8192ull * 4, "v.oa");
+    V.rids = AV(M * 6ull * 4, "v.rids");
+    V.rw = AV(M * 6ull * 4, "v.rw");
+    V.plog = AV(M * 384ull * 4, "v.plog");
+    V.ekv[0] = AV(M * 25600ull * 4, "v.ekv0");
+    V.ekv[1] = AV(M * 25600ull * 4, "v.ekv1");
+    V.edeq = AV(M * 24ull * 256 * 4, "v.edeq");
+    V.kv_stage = AV((size_t)cfg_.n_layers * M * 512ull * 2, "v.kv_stage");
+    V.moe_scratch = AV(q::moe_verify_scratch_bytes(M), "v.moe_scr");
+    V.ptr_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.ptr_tbl");
+    V.uniq_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.uniq_tbl");
+    V.logits = AV((size_t)M * cfg_.vocab * 4, "v.logits");
+    V.arg = AV(M * 4ull, "v.arg");
+    V.arg_val = AV(M * 4ull, "v.arg_val");
+    V.init = true;
+  }
+
+  Timer tt;
+  const int start = pos_;
+  const LayerStats st0 = cache_->total_stats();
+
+  // 1) Snapshot rollback state (EngramHasher + 4 compressor partial states <= 32 KiB total)
+  const EngramHasher::State hs_bak = hasher_->state();
+  for (int i = 0; i < 4; i++) memcpy(V.cst_bak[i].data(), P.ast.cst[i].cpu(), P.ast.cst[i].size);
+
+  // 2) CPU: Engram hashes + async row fetches + token embeddings
+  Timer te;
+  const size_t emb_rb = te_->row_bytes();
+  const size_t eng_rb = ef_->row_bytes();
+  const int emb_type = (int)te_->type();
+  const int eng_type = (int)ef_->type();
+  if (P.epend.active) { P.epend.t0.wait(); P.epend.t1.wait(); P.epend.active = false; }
+  std::vector<uint32_t> ehs((size_t)n * 48);
+  hasher_->hash_from(hs_bak, toks, n, ehs.data());
+  std::vector<uint64_t> er0((size_t)n * 24), er1((size_t)n * 24);
+  for (int t = 0; t < n; t++)
+    for (int c = 0; c < 24; c++) { er0[t * 24 + c] = ehs[t * 48 + c]; er1[t * 24 + c] = ehs[t * 48 + 24 + c]; }
+  char* erow_dst = (char*)P.erow_b[0].cpu();
+  EngramFetcher::Ticket tk0 = ef_->fetch(er0.data(), er0.size(), erow_dst);
+  EngramFetcher::Ticket tk1 = ef_->fetch(er1.data(), er1.size(), erow_dst + (size_t)n * 24 * eng_rb);
+  te_->fetch(toks, n, P.embrows.cpu());
+  double engram_ms = te.ms();
+
+  // 3) Single Metal command buffer for all 40 layers + head (exact F32 decode math)
+  id<MTLDevice> dev = (__bridge id<MTLDevice>)Device::get().device();
+  static id<MTLSharedEvent> vrdy = [dev newSharedEvent];
+  static id<MTLSharedEvent> vgo = [dev newSharedEvent];
+  static id<MTLSharedEvent> veng = [dev newSharedEvent];
+  static id<MTLFence> vf_att = [dev newFence];
+  static id<MTLFence> vf_gap = [dev newFence];
+  static id<MTLFence> vf_eng = [dev newFence];
+  static uint64_t vtb = 0, veb = 0;
+  const uint64_t b0 = vtb, ev_eng = ++veb;
+  vtb += cfg_.n_layers;
+  static const std::vector<Buffer> no_arena;
+  const std::vector<Buffer>& arena = cache_->arena_resident() ? no_arena : cache_->buffers();
+  static const bool use_bf16_router = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
+  static const bool pred_on = env_int("MACSEEK_PRED", 1) != 0;
+  static const int pred_k = (int)env_int("MACSEEK_PRED_K", 8);
+  static const float pred_bias_alpha = (float)env_f("MACSEEK_PRED_BIAS_ALPHA", 0.15);
+  static const bool pf_cancel = env_int("MACSEEK_PF_CANCEL", 1) != 0;
+  static const bool l0_pred_on = env_int("MACSEEK_L0_PRED", 1) != 0;
+  static const bool vprof = env_int("MACSEEK_VERIFY_PROF", 0) != 0;
+
+  if (vprof) {
+    // Hardware GPU stage profiler (exact per-stage MTLCommandBuffer gpu_ms, only active when MACSEEK_VERIFY_PROF=1).
+    tk0.wait(); tk1.wait();
+    double st_ms[14] = {};
+    auto run_s = [&](int idx, auto&& fn) {
+      Enc es;
+      fn(es);
+      es.wait();
+      st_ms[idx] += es.gpu_ms();
+    };
+    run_s(0, [&](Enc& es) {
+      arch::encode_embed(es, emb_type, P.embrows, (uint32_t)emb_rb, V.h, n, 4);
+      es.barrier();
+      for (int s = 0; s < 2; s++) {
+        const int el = cfg_.engram_layers[s];
+        arch::encode_engram_rows(es, eng_type, P.erow_b[0].sub((size_t)s * n * 24 * eng_rb, (size_t)n * 24 * eng_rb),
+                                 (uint32_t)eng_rb, V.edeq, n * 24);
+        es.barrier();
+        const W& ew = P.L[el].engram_kv;
+        q::encode_matvec_exact_n(es, ew.t, ew.b, ew.rows, ew.cols, V.edeq, V.ekv[s], n);
+        es.barrier();
+      }
+    });
+    int hc = 0;
+    auto ch = [&]() -> const Buffer& { return hc ? V.h2 : V.h; };
+    auto nh = [&]() -> const Buffer& { return hc ? V.h : V.h2; };
+    std::vector<ExpertLease> leases;
+    leases.reserve(cfg_.n_layers);
+    for (int l = 0; l < cfg_.n_layers; l++) {
+      const LayerW& L = P.L[l];
+      const bool kvsrc = attn::is_kv_source(l), idxsrc = attn::is_index_source(l);
+      const int sl = kvsrc ? attn::src_slot(l) : 0;
+      const Buffer kv_l = V.kv_stage.sub((size_t)l * 8 * 512 * 2, (size_t)n * 512 * 2);
+      run_s(1, [&](Enc& es) {
+        if (cfg_.is_engram(l)) {
+          arch::HcStep h1; h1.h_in = ch(); h1.h_out = nh(); hc ^= 1; h1.x_sub = V.sub; h1.mix_prev = V.mixF;
+          h1.n = n; h1.exact_verify = true; arch::encode_hc_step(es, h1, P.asc); es.barrier();
+          const int se = (l == cfg_.engram_layers[0]) ? 0 : 1;
+          arch::encode_engram_gate(es, ch(), V.ekv[se], L.engram_gate.b, n, P.asc); es.barrier();
+          arch::HcStep h2; h2.h_in = ch(); h2.h_out = ch(); h2.mix_prev = V.mixF;
+          h2.fn = L.hc_attn_fn.b; h2.scale = L.hc_attn_scale.b; h2.base = L.hc_attn_base.b;
+          h2.mix_out = V.mixA; h2.norm_w = L.attn_norm.b; h2.x_out = V.x;
+          h2.n = n; h2.row_splits = 2; h2.exact_verify = true; arch::encode_hc_step(es, h2, P.asc); es.barrier();
+        } else {
+          arch::HcStep a;
+          if (l > 0) { a.h_in = ch(); a.h_out = nh(); a.x_sub = V.sub; hc ^= 1; }
+          else { a.h_in = ch(); a.h_out = ch(); a.broadcast_mix_prev = true; }
+          a.mix_prev = (l == 0) ? P.mix_ident : V.mixF;
+          a.fn = L.hc_attn_fn.b; a.scale = L.hc_attn_scale.b; a.base = L.hc_attn_base.b;
+          a.mix_out = V.mixA; a.norm_w = L.attn_norm.b; a.x_out = V.x;
+          a.n = n; a.row_splits = 2; a.exact_verify = true; arch::encode_hc_step(es, a, P.asc); es.barrier();
+        }
+      });
+      run_s(2, [&](Enc& es) {
+        q::encode_matvec_exact_n(es, L.q_a.t, L.q_a.b, L.q_a.rows, L.q_a.cols, V.x, V.qa, n);
+        q::encode_matvec_exact_n(es, L.kv.t, L.kv.b, L.kv.rows, L.kv.cols, V.x, V.kv, n);
+        if (kvsrc) { q::encode_matvec_exact_n(es, L.c_kv.t, L.c_kv.b, L.c_kv.rows, L.c_kv.cols, V.x, V.ckv[sl], n);
+                     if (L.c_gate) q::encode_matvec_exact_n(es, L.c_gate.t, L.c_gate.b, L.c_gate.rows, L.c_gate.cols, V.x, V.cgate[sl], n); }
+        if (idxsrc) q::encode_matvec_exact_n(es, L.idx_proj.t, L.idx_proj.b, L.idx_proj.rows, L.idx_proj.cols, V.x, V.iw, n);
+        es.barrier();
+      });
+      run_s(3, [&](Enc& es) {
+        arch::encode_rmsnorm(es, V.qa, L.q_a_norm.b, V.qrn, n, 1280, cfg_.norm_eps);
+        attn::encode_kv_window_to(es, P.ast, l, V.kv, L.kv_norm.b, kv_l, start, n);
+        if (kvsrc) {
+          attn::LayerIO io; io.layer = l; io.c_kv = V.ckv[sl]; io.c_gate = L.c_gate ? V.cgate[sl] : Buffer{};
+          io.c_norm = L.c_norm.b; io.idx_wk = L.idx_k.b; io.idx_knorm = L.idx_knorm.b;
+          attn::encode_compress(es, P.ast, l, io, start, n, false);
+        }
+        es.barrier();
+      });
+      run_s(4, [&](Enc& es) {
+        q::encode_matvec_exact_n(es, L.q_b.t, L.q_b.b, L.q_b.rows, L.q_b.cols, V.qrn, V.q, n);
+        if (idxsrc) q::encode_matvec_exact_n(es, L.idx_qb.t, L.idx_qb.b, L.idx_qb.rows, L.idx_qb.cols, V.qrn, V.iq, n);
+        es.barrier();
+      });
+      if (idxsrc) run_s(5, [&](Enc& es) { attn::encode_index_verify(es, P.ast, l, V.iq, V.iw, start, n); });
+      run_s(6, [&](Enc& es) { attn::encode_sparse_verify(es, P.ast, l, V.q, kv_l, L.sinks.b, V.aout, start, n, true); });
+      run_s(7, [&](Enc& es) {
+        if (o_.actq_out) { attn::encode_quant_sim(es, V.aout, (uint32_t)n * 64 * 512, 0); es.barrier(); }
+        q::encode_matvec_exact_n(es, L.o_a.t, L.o_a.b, L.o_a.rows, L.o_a.cols, V.aout, V.oa, n, false, 8);
+        es.barrier();
+        q::encode_matvec_exact_n(es, L.o_b.t, L.o_b.b, L.o_b.rows, L.o_b.cols, V.oa, V.sub, n);
+        es.barrier();
+      });
+      run_s(8, [&](Enc& es) {
+        arch::HcStep a; a.h_in = ch(); a.h_out = nh(); hc ^= 1;
+        a.x_sub = V.sub; a.mix_prev = V.mixA;
+        a.fn = L.hc_ffn_fn.b; a.scale = L.hc_ffn_scale.b; a.base = L.hc_ffn_base.b;
+        a.mix_out = V.mixF; a.norm_w = L.ffn_norm.b; a.x_out = V.x;
+        a.n = n; a.row_splits = 2; a.exact_verify = true; arch::encode_hc_step(es, a, P.asc); es.barrier();
+      });
+      run_s(9, [&](Enc& es) {
+        const bool bf16 = use_bf16_router && (bool)L.gate_inp_bf16;
+        arch::encode_router_fused_n(es, V.x, bf16 ? L.gate_inp_bf16 : L.gate_inp.b, L.bias.b, V.rids, V.rw, n, P.asc, bf16);
+        if (pred_on && l + 1 < cfg_.n_layers && !P.pred_w.empty()) {
+          const W& pg = P.pred_w[l + 1];
+          q::encode_matvec_exact_n(es, pg.t, pg.b, pg.rows, pg.cols, V.x, V.plog, n);
+        }
+        es.barrier();
+      });
+      const int* rids = (const int*)V.rids.cpu();
+      int uniq_ids[48], n_uniq = 0, tk_to_u[48];
+      for (int i = 0; i < n * 6; i++) {
+        int id = rids[i], u = -1;
+        for (int j = 0; j < n_uniq; j++) if (uniq_ids[j] == id) { u = j; break; }
+        if (u < 0) { u = n_uniq; uniq_ids[n_uniq++] = id; }
+        tk_to_u[i] = u;
+      }
+      ExpertLease lease = cache_->ensure(l, uniq_ids, n_uniq);
+      if (lease.ticket) lease.wait();
+      uint64_t* ptbl = (uint64_t*)((char*)V.ptr_tbl.cpu() + (size_t)l * 4096);
+      q::UniqueGuDesc* utbl = (q::UniqueGuDesc*)((char*)V.uniq_tbl.cpu() + (size_t)l * 4096);
+      for (int u = 0; u < n_uniq; u++) { utbl[u].g = lease.views[u].gpu[0]; utbl[u].u = lease.views[u].gpu[1]; utbl[u].n_uses = 0; utbl[u].pad = 0; }
+      for (int u = n_uniq; u < n * 6; u++) utbl[u].n_uses = 0;
+      for (int t = 0; t < n; t++) for (int k = 0; k < 6; k++) {
+        int i = t * 6 + k, u = tk_to_u[i];
+        ptbl[i * 3 + 0] = lease.views[u].gpu[0]; ptbl[i * 3 + 1] = lease.views[u].gpu[1]; ptbl[i * 3 + 2] = lease.views[u].gpu[2];
+        utbl[u].tk[utbl[u].n_uses++] = (uint32_t)((t << 4) | k);
+      }
+      const auto& lay = cache_->layout().layers[l];
+      q::MoeDecodeArgs m;
+      m.t_gate_up = (QType)(int)lay.mat[0].type; m.t_down = (QType)(int)lay.mat[2].type;
+      m.n_routed = 6; m.weights = V.rw; m.has_shared = true; m.t_shared = L.sh_gate.t;
+      m.shared = q::ExpertSlot{L.sh_gate.b, L.sh_up.b, L.sh_down.b};
+      m.x = V.x; m.y = V.sub; m.scratch = V.moe_scratch; m.overwrite_shared = true;
+      run_s(10, [&](Enc& es) { q::encode_moe_verify_shared(es, m, n, true, true); es.barrier(); });
+      const Buffer uniq_l = V.uniq_tbl.sub((size_t)l * 4096, (size_t)n * 6 * sizeof(q::UniqueGuDesc));
+      const Buffer ptr_l = V.ptr_tbl.sub((size_t)l * 4096, (size_t)n * 6 * 3 * 8);
+      run_s(11, [&](Enc& es) {
+        if (!arena.empty()) es.use_resources(arena);
+        q::encode_moe_verify_routed(es, m, uniq_l, ptr_l, n);
+        es.barrier();
+      });
+      leases.push_back(std::move(lease));
+    }
+    run_s(12, [&](Enc& es) {
+      arch::HcStep a; a.h_in = ch(); a.h_out = ch(); a.x_sub = V.sub; a.mix_prev = V.mixF;
+      a.norm_w = P.out_norm.b; a.x_out = V.x; a.n = n; a.exact_verify = true;
+      arch::encode_hc_step(es, a, P.asc); es.barrier();
+      q::encode_matvec_exact_n(es, P.head.t, P.head.b, P.head.rows, P.head.cols, V.x, V.logits, n); es.barrier();
+      arch::encode_argmax(es, V.logits, n, cfg_.vocab, V.arg, V.arg_val, P.asc); es.barrier();
+    });
+    static const char* names[13] = {"emb+eng","hc_att","proj","kv+cmp","q_b","index","sparse","oa+ob","hc_ffn","rtr+pd","sh_moe","rt_moe","head"};
+    double sum = 0; for (int i = 0; i < 13; i++) sum += st_ms[i];
+    static int vprof_cnt = 0;
+    if (++vprof_cnt >= 3 && vprof_cnt <= 8) {
+      fprintf(stderr, "VPROF K=%d step %d sum=%.2f ms |", n, vprof_cnt, sum);
+      for (int i = 0; i < 13; i++) fprintf(stderr, " %s=%.2f", names[i], st_ms[i]);
+      fprintf(stderr, "\n");
+    }
+    const uint32_t* argp = (const uint32_t*)V.arg.cpu();
+    for (int t = 0; t < n; t++) out_toks[t] = (int32_t)argp[t];
+    int keep = 1;
+    while (keep < n && out_toks[keep - 1] == toks[keep]) keep++;
+    for (int l = 0; l < cfg_.n_layers; l++) {
+      const char* src = (const char*)V.kv_stage.cpu() + (size_t)l * 8 * 512 * 2;
+      char* dst = (char*)P.ast.win[l].cpu();
+      for (int t = 0; t < keep; t++) memcpy(dst + (size_t)((start + t) % attn::kWin) * 512 * 2, src + (size_t)t * 512 * 2, 512 * 2);
+    }
+    if (keep < n) {
+      static const int kv_srcs[4] = {2, 8, 14, 20};
+      for (int sl = 0; sl < 4; sl++) {
+        const int r = attn::ratio_of(kv_srcs[sl]);
+        if (r <= 1) continue;
+        float* cst = (float*)P.ast.cst[sl].cpu();
+        memcpy(cst, V.cst_bak[sl].data(), V.cst_bak[sl].size());
+        const int end_p = start + keep, first = std::max(start, (end_p / r) * r);
+        const float* ck = (const float*)V.ckv[sl].cpu(), *cg = (const float*)V.cgate[sl].cpu();
+        for (int p = first; p < end_p; p++) {
+          int off = p - start, slot = p % r;
+          memcpy(cst + (size_t)slot * 512, ck + (size_t)off * 512, 512 * sizeof(float));
+          memcpy(cst + (size_t)(r + slot) * 512, cg + (size_t)off * 512, 512 * sizeof(float));
+        }
+      }
+    }
+    hasher_->set_state(hs_bak);
+    std::vector<uint32_t> tmp((size_t)keep * 48);
+    hasher_->hash(toks, keep, tmp.data());
+    pos_ = start + keep;
+    P.pre.pos = -1;
+    return keep;
+  }
+
+  Timer tenc;
+  Enc e;
+  auto ce = [&]() { return (__bridge id<MTLComputeCommandEncoder>)e.encoder(); };
+  arch::encode_embed(e, emb_type, P.embrows, (uint32_t)emb_rb, V.h, n, 4);
+  e.barrier();
+
+  int hcur = 0;
+  auto cur_h = [&]() -> const Buffer& { return hcur ? V.h2 : V.h; };
+  auto next_h = [&]() -> const Buffer& { return hcur ? V.h : V.h2; };
+  auto mv_n = [&](const W& w, const Buffer& x, const Buffer& y, int groups = 1) {
+    q::encode_matvec_exact_n(e, w.t, w.b, w.rows, w.cols, x, y, n, false, groups);
+  };
+
+  for (int l = 0; l < cfg_.n_layers; l++) {
+    const LayerW& L = P.L[l];
+    const bool kvsrc = attn::is_kv_source(l), idxsrc = attn::is_index_source(l);
+    const int sl = kvsrc ? attn::src_slot(l) : 0;
+    const Buffer kv_l = V.kv_stage.sub((size_t)l * 8 * 512 * 2, (size_t)n * 512 * 2);
+
+    if (l == cfg_.engram_layers[0]) {
+      [ce() updateFence:vf_eng];
+      e.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:veng value:ev_eng]; });
+      [ce() waitForFence:vf_eng];
+      for (int s = 0; s < 2; s++) {
+        const int el = cfg_.engram_layers[s];
+        arch::encode_engram_rows(e, eng_type, P.erow_b[0].sub((size_t)s * n * 24 * eng_rb, (size_t)n * 24 * eng_rb),
+                                 (uint32_t)eng_rb, V.edeq, n * 24);
+        e.barrier();
+        const W& ew = P.L[el].engram_kv;
+        q::encode_matvec_exact_n(e, ew.t, ew.b, ew.rows, ew.cols, V.edeq, V.ekv[s], n);
+        e.barrier();
+      }
+    }
+
+    // ---- HC boundary into attention (+ engram at layers 1 & 14) ----
+    if (true) {
+    if (cfg_.is_engram(l)) {
+      arch::HcStep h1; h1.h_in = cur_h(); h1.h_out = next_h(); hcur ^= 1; h1.x_sub = V.sub; h1.mix_prev = V.mixF;
+      h1.n = n; h1.exact_verify = true;
+      arch::encode_hc_step(e, h1, P.asc); e.barrier();
+      const int se = (l == cfg_.engram_layers[0]) ? 0 : 1;
+      arch::encode_engram_gate(e, cur_h(), V.ekv[se], L.engram_gate.b, n, P.asc); e.barrier();
+      arch::HcStep h2; h2.h_in = cur_h(); h2.h_out = cur_h(); h2.mix_prev = V.mixF;
+      h2.fn = L.hc_attn_fn.b; h2.scale = L.hc_attn_scale.b; h2.base = L.hc_attn_base.b;
+      h2.mix_out = V.mixA; h2.norm_w = L.attn_norm.b; h2.x_out = V.x;
+      h2.n = n; h2.row_splits = 2; h2.exact_verify = true;
+      arch::encode_hc_step(e, h2, P.asc); e.barrier();
+    } else {
+      arch::HcStep a;
+      if (l > 0) { a.h_in = cur_h(); a.h_out = next_h(); a.x_sub = V.sub; hcur ^= 1; }
+      else { a.h_in = cur_h(); a.h_out = cur_h(); a.broadcast_mix_prev = true; }
+      a.mix_prev = (l == 0) ? P.mix_ident : V.mixF;
+      a.fn = L.hc_attn_fn.b; a.scale = L.hc_attn_scale.b; a.base = L.hc_attn_base.b;
+      a.mix_out = V.mixA; a.norm_w = L.attn_norm.b; a.x_out = V.x;
+      a.n = n; a.row_splits = 2; a.exact_verify = true;
+      arch::encode_hc_step(e, a, P.asc); e.barrier();
+    }
+    }
+
+    // ---- attention projections ----
+    if (true) {
+      mv_n(L.q_a, V.x, V.qa);
+      mv_n(L.kv, V.x, V.kv);
+      if (kvsrc) { mv_n(L.c_kv, V.x, V.ckv[sl]); if (L.c_gate) mv_n(L.c_gate, V.x, V.cgate[sl]); }
+      if (idxsrc) mv_n(L.idx_proj, V.x, V.iw);
+      e.barrier();
+    }
+
+    // ---- q_a norm + KV stage + compressor ----
+    if (true) {
+      arch::encode_rmsnorm(e, V.qa, L.q_a_norm.b, V.qrn, n, 1280, cfg_.norm_eps);
+      attn::encode_kv_window_to(e, P.ast, l, V.kv, L.kv_norm.b, kv_l, start, n);
+      if (kvsrc) {
+        attn::LayerIO io; io.layer = l;
+        io.c_kv = V.ckv[sl]; io.c_gate = L.c_gate ? V.cgate[sl] : Buffer{};
+        io.c_norm = L.c_norm.b; io.idx_wk = L.idx_k.b; io.idx_knorm = L.idx_knorm.b;
+        attn::encode_compress(e, P.ast, l, io, start, n, false);
+      }
+      e.barrier();
+    }
+
+    // ---- q_b + idx_qb ----
+    if (true) {
+      mv_n(L.q_b, V.qrn, V.q);
+      if (idxsrc) mv_n(L.idx_qb, V.qrn, V.iq);
+      e.barrier();
+    }
+
+    // ---- indexer + sparse attention (exact decode math per token) ----
+    if (true) {
+      if (idxsrc) attn::encode_index_verify(e, P.ast, l, V.iq, V.iw, start, n);
+      attn::encode_sparse_verify(e, P.ast, l, V.q, kv_l, L.sinks.b, V.aout, start, n, true);
+    }
+
+    // ---- output projections ----
+    if (true) {
+      if (o_.actq_out) { attn::encode_quant_sim(e, V.aout, (uint32_t)n * 64 * 512, 0); e.barrier(); }
+      mv_n(L.o_a, V.aout, V.oa, 8);
+      e.barrier();
+      mv_n(L.o_b, V.oa, V.sub);
+      e.barrier();
+    }
+
+    // ---- HC boundary into FFN ----
+    if (true) {
+      arch::HcStep a; a.h_in = cur_h(); a.h_out = next_h(); hcur ^= 1;
+      a.x_sub = V.sub; a.mix_prev = V.mixA;
+      a.fn = L.hc_ffn_fn.b; a.scale = L.hc_ffn_scale.b; a.base = L.hc_ffn_base.b;
+      a.mix_out = V.mixF; a.norm_w = L.ffn_norm.b; a.x_out = V.x;
+      a.n = n; a.row_splits = 2; a.exact_verify = true;
+      arch::encode_hc_step(e, a, P.asc); e.barrier();
+    }
+
+    // ---- router + next-layer prediction ----
+    if (true) {
+      const bool bf16 = use_bf16_router && (bool)L.gate_inp_bf16;
+      arch::encode_router_fused_n(e, V.x, bf16 ? L.gate_inp_bf16 : L.gate_inp.b, L.bias.b, V.rids, V.rw, n, P.asc, bf16);
+      if (pred_on && l + 1 < cfg_.n_layers && !P.pred_w.empty()) {
+        const W& pg = P.pred_w[l + 1];
+        q::encode_matvec_exact_n(e, pg.t, pg.b, pg.rows, pg.cols, V.x, V.plog, n);
+      }
+    }
+
+    // ---- handshake: shared MoE (overwrite V.sub) runs in gap; routed MoE after go ----
+    const auto& lay = cache_->layout().layers[l];
+    q::MoeDecodeArgs m;
+    m.t_gate_up = (QType)(int)lay.mat[0].type; m.t_down = (QType)(int)lay.mat[2].type;
+    m.n_routed = 6; m.weights = V.rw; m.has_shared = true; m.t_shared = L.sh_gate.t;
+    m.shared = q::ExpertSlot{L.sh_gate.b, L.sh_up.b, L.sh_down.b};
+    m.x = V.x; m.y = V.sub; m.scratch = V.moe_scratch;
+    m.overwrite_shared = true;
+
+    const uint64_t val = b0 + 1 + (uint64_t)l;
+    [ce() updateFence:vf_att];
+    e.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeSignalEvent:vrdy value:val]; });
+    [ce() waitForFence:vf_att];
+    q::encode_moe_verify_shared(e, m, n, true, true);
+    [ce() updateFence:vf_gap];
+    e.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:vgo value:val]; });
+    [ce() waitForFence:vf_gap];
+    if (!arena.empty()) e.use_resources(arena);
+    const Buffer uniq_l = V.uniq_tbl.sub((size_t)l * 4096, (size_t)n * 6 * sizeof(q::UniqueGuDesc));
+    const Buffer ptr_l = V.ptr_tbl.sub((size_t)l * 4096, (size_t)n * 6 * 3 * 8);
+    q::encode_moe_verify_routed(e, m, uniq_l, ptr_l, n);
+    e.barrier();
+  }
+
+  // ---- Head: final HC step + output projection + argmax for all n tokens ----
+  if (true) {
+    arch::HcStep a; a.h_in = cur_h(); a.h_out = cur_h(); a.x_sub = V.sub; a.mix_prev = V.mixF;
+    a.norm_w = P.out_norm.b; a.x_out = V.x; a.n = n; a.exact_verify = true;
+    arch::encode_hc_step(e, a, P.asc); e.barrier();
+    mv_n(P.head, V.x, V.logits);
+    e.barrier();
+    arch::encode_argmax(e, V.logits, n, cfg_.vocab, V.arg, V.arg_val, P.asc);
+    e.barrier();
+  }
+  const double encode_ms = tenc.ms();
+  e.commit();
+  if (l0_pred_on && !P.mem_pressure) {
+    int l0_ids[48], l0_cnt = 0;
+    uint8_t seen[384] = {};
+    for (int t = 0; t < n; t++) {
+      const auto& ent = P.l0_tab[(uint32_t)toks[t] & 4095u];
+      if (ent.tok == toks[t]) {
+        for (int k = 0; k < 6; k++) {
+          int id = ent.ids[k];
+          if (!seen[id]) { seen[id] = 1; l0_ids[l0_cnt++] = id; }
+        }
+      }
+    }
+    if (l0_cnt > 0) cache_->prefetch(0, l0_ids, l0_cnt);
+  }
+  {
+    Timer tw_e;
+    tk0.wait(); tk1.wait();
+    veng.signaledValue = ev_eng;
+    engram_ms += tw_e.ms();
+  }
+
+  // 4) CPU handshake loop across all 40 layers: deduplicate experts, single batch ensure(), fill tables, prefetch l+1
+  double wait_ms = 0, exp_ms = 0;
+  std::vector<ExpertLease> leases;
+  leases.reserve(cfg_.n_layers);
+  auto prefetch_next_n = [&](int l) {
+    if (!pred_on || l + 1 >= cfg_.n_layers || P.mem_pressure) return;
+    const float* bias = (const float*)P.L[l + 1].bias.b.cpu();
+    const float* bema = pred_bias_alpha > 0.f ? P.pred_adapt.bias_ema[l + 1] : nullptr;
+    uint8_t votes[384] = {};
+    float best_sc[384];
+    int cand_ids[64], cand_cnt = 0;
+    const int k_per = std::min(pred_k, 6);
+    for (int t = 0; t < n; t++) {
+      const float* lg = (const float*)V.plog.cpu() + (size_t)t * 384;
+      std::pair<float, int> sc[384];
+      for (int x = 0; x < 384; x++) {
+        float v = bema ? (lg[x] + bema[x]) : lg[x];
+        float sp = v > 20.f ? v : std::log1p(std::exp(v));
+        sc[x] = {std::sqrt(sp) + bias[x], x};
+      }
+      std::partial_sort(sc, sc + k_per, sc + 384, [](auto& a, auto& b) { return a.first > b.first; });
+      for (int r = 0; r < k_per; r++) {
+        int id = sc[r].second;
+        if (votes[id] == 0) { best_sc[id] = sc[r].first; cand_ids[cand_cnt++] = id; }
+        else if (sc[r].first > best_sc[id]) best_sc[id] = sc[r].first;
+        votes[id]++;
+      }
+    }
+    if (cand_cnt > 1) {
+      std::sort(cand_ids, cand_ids + cand_cnt, [&](int a, int b) {
+        return votes[a] != votes[b] ? votes[a] > votes[b] : best_sc[a] > best_sc[b];
+      });
+    }
+    const int max_pf = std::min(cand_cnt, 8 + 2 * n);
+    if (max_pf > 0) cache_->prefetch(l + 1, cand_ids, max_pf);
+  };
+
+  for (int l = 0; l < cfg_.n_layers; l++) {
+    Timer tw;
+    while (vrdy.signaledValue < b0 + 1 + (uint64_t)l) {}
+    wait_ms += tw.ms();
+    Timer tx;
+    const int* rids = (const int*)V.rids.cpu();
+    int uniq_ids[48];
+    int n_uniq = 0;
+    int tk_to_u[48];
+    for (int i = 0; i < n * 6; i++) {
+      int id = rids[i];
+      int u = -1;
+      for (int j = 0; j < n_uniq; j++) if (uniq_ids[j] == id) { u = j; break; }
+      if (u < 0) { u = n_uniq; uniq_ids[n_uniq++] = id; }
+      tk_to_u[i] = u;
+    }
+    ExpertLease lease = cache_->ensure(l, uniq_ids, n_uniq);
+    uint64_t* ptbl = (uint64_t*)((char*)V.ptr_tbl.cpu() + (size_t)l * 4096);
+    q::UniqueGuDesc* utbl = (q::UniqueGuDesc*)((char*)V.uniq_tbl.cpu() + (size_t)l * 4096);
+    for (int u = 0; u < n_uniq; u++) {
+      utbl[u].g = lease.views[u].gpu[0];
+      utbl[u].u = lease.views[u].gpu[1];
+      utbl[u].n_uses = 0;
+      utbl[u].pad = 0;
+    }
+    for (int u = n_uniq; u < n * 6; u++) utbl[u].n_uses = 0;
+    for (int t = 0; t < n; t++) {
+      for (int k = 0; k < 6; k++) {
+        const int i = t * 6 + k;
+        const int u = tk_to_u[i];
+        ptbl[i * 3 + 0] = lease.views[u].gpu[0];
+        ptbl[i * 3 + 1] = lease.views[u].gpu[1];
+        ptbl[i * 3 + 2] = lease.views[u].gpu[2];
+        utbl[u].tk[utbl[u].n_uses++] = (uint32_t)((t << 4) | k);
+      }
+    }
+    if (!lease.ticket) {
+      vgo.signaledValue = b0 + 1 + (uint64_t)l;
+      if (pf_cancel) cache_->cancel_unused_prefetches(l);
+      if (l == 0 && l0_pred_on) {
+        for (int t = 0; t < n; t++) {
+          auto& ent = P.l0_tab[(uint32_t)toks[t] & 4095u];
+          ent.tok = toks[t];
+          for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)rids[t * 6 + k];
+        }
+      }
+      prefetch_next_n(l);
+    } else {
+      if (pf_cancel) cache_->cancel_unused_prefetches(l);
+      if (l == 0 && l0_pred_on) {
+        for (int t = 0; t < n; t++) {
+          auto& ent = P.l0_tab[(uint32_t)toks[t] & 4095u];
+          ent.tok = toks[t];
+          for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)rids[t * 6 + k];
+        }
+      }
+      prefetch_next_n(l);
+      lease.wait();
+      vgo.signaledValue = b0 + 1 + (uint64_t)l;
+    }
+    leases.push_back(std::move(lease));
+    exp_ms += tx.ms();
+  }
+
+  Timer tw_tail;
+  e.wait();
+  wait_ms += tw_tail.ms();
+  const double gpu_ms = e.gpu_ms();
+
+  const uint32_t* argp = (const uint32_t*)V.arg.cpu();
+  for (int t = 0; t < n; t++) out_toks[t] = (int32_t)argp[t];
+
+  // 5) Exact greedy verification + < 3 us CPU commit/rollback
+  int keep = 1;
+  while (keep < n && out_toks[keep - 1] == toks[keep]) keep++;
+
+  for (int l = 0; l < cfg_.n_layers; l++) {
+    const char* src = (const char*)V.kv_stage.cpu() + (size_t)l * 8 * 512 * 2;
+    char* dst = (char*)P.ast.win[l].cpu();
+    for (int t = 0; t < keep; t++) {
+      const size_t slot = (size_t)((start + t) % attn::kWin);
+      memcpy(dst + slot * 512 * 2, src + (size_t)t * 512 * 2, 512 * 2);
+    }
+  }
+  if (keep < n) {
+    static const int kv_srcs[4] = {2, 8, 14, 20};
+    for (int sl = 0; sl < 4; sl++) {
+      const int r = attn::ratio_of(kv_srcs[sl]);
+      if (r <= 1) continue;
+      float* cst = (float*)P.ast.cst[sl].cpu();
+      memcpy(cst, V.cst_bak[sl].data(), V.cst_bak[sl].size());
+      const int end_p = start + keep;
+      const int first = std::max(start, (end_p / r) * r);
+      const float* ck = (const float*)V.ckv[sl].cpu();
+      const float* cg = (const float*)V.cgate[sl].cpu();
+      for (int p = first; p < end_p; p++) {
+        const int off = p - start;
+        const int slot = p % r;
+        memcpy(cst + (size_t)slot * 512, ck + (size_t)off * 512, 512 * sizeof(float));
+        memcpy(cst + (size_t)(r + slot) * 512, cg + (size_t)off * 512, 512 * sizeof(float));
+      }
+    }
+  }
+  {
+    std::vector<uint32_t> dummy((size_t)keep * 48);
+    hasher_->set_state(hs_bak);
+    hasher_->hash(toks, keep, dummy.data());
+  }
+
+  pos_ = start + keep;
+  const LayerStats st1 = cache_->total_stats();
+  prof_.tokens += keep;
+  prof_.total_ms += tt.ms();
+  prof_.gpu_wait_ms += wait_ms;
+  prof_.expert_ms += exp_ms;
+  prof_.encode_ms += encode_ms;
+  prof_.engram_ms += engram_ms;
+  prof_.gpu_ms += gpu_ms;
+  prof_.io_stall_ms += st1.stall_ms - st0.stall_ms;
+  prof_.io_bytes += st1.bytes_read - st0.bytes_read;
+  return keep;
 }
 
 // ---------------------------------------------------------------- snapshot ----

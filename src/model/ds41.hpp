@@ -75,6 +75,11 @@ class Model {
   int32_t decode(int32_t tok, float* logits = nullptr, float temperature = 0.f, uint64_t seed = 0);
   // Same, returning GPU top-k (k <= 64) + exact full-vocab logsumexp (516 B copy vs 517 KB).
   int32_t decode_topk(int32_t tok, int k, float temperature, TopKOut& out);
+  // Bit-exact speculative verification of n tokens (1 <= n <= 8) starting at pos().
+  // toks[0] is the current known input token; toks[1..n-1] are n-1 draft tokens.
+  // Writes exact greedy next tokens to out_toks[0..n-1], commits only keep (1..n) accepted tokens
+  // with < 3 us CPU rollback of KV/compressor/engram state, advances pos_ += keep, and returns keep.
+  int verify_step(const int32_t* toks, int n, int32_t* out_toks);
 
   bool save_state(const std::string& path) const;
   bool load_state(const std::string& path);

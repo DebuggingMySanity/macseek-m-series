@@ -105,17 +105,18 @@ void init(State& s, const Options& o) {
   // Write-before-read scratch buffers don't need startup memset (OS zero-pages on demand, saving ~1 GiB RSS in decode).
   auto AS = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, false); };
   s.chunk_kv = AS((size_t)nmax * kD * 2, "attn.chunk_kv");
+  constexpr int kVMax = 8;
   const int max_splits = (kWin + kTopk + 15) / 16;
-  s.part = AS((size_t)max_splits * kH * kD * 4, "attn.part");
-  s.ml = AS((size_t)max_splits * kH * 8, "attn.ml");
-  s.dec_scores = AS((size_t)(o.max_pos + kRowPad) * 4, "attn.dec_scores");
-  s.dec_bscores = AS((size_t)(max_blocks + kRowPad) * 4, "attn.dec_bscores");
+  s.part = AS((size_t)kVMax * max_splits * kH * kD * 4, "attn.part");
+  s.ml = AS((size_t)kVMax * max_splits * kH * 8, "attn.ml");
+  s.dec_scores = AS((size_t)kVMax * (o.max_pos + kRowPad) * 4, "attn.dec_scores");
+  s.dec_bscores = AS((size_t)kVMax * (max_blocks + kRowPad) * 4, "attn.dec_bscores");
   s.topk = AS((size_t)nmax * kTopk * 4, "attn.topk");
-  s.dec_hist = d.alloc(2 * 4096 * 4, "attn.dec_hist");
-  s.dec_ctl = d.alloc(2 * 4 * 4, "attn.dec_ctl");
-  s.dec_sel = d.alloc(2 * 2048 * 4, "attn.dec_sel");
-  s.dec_cand = AS((size_t)2 * o.dec_cand_cap * 8, "attn.dec_cand");
-  s.cand_list = d.alloc((size_t)kCandBlocks * 4, "attn.cand_list");
+  s.dec_hist = d.alloc((size_t)kVMax * 2 * 4096 * 4, "attn.dec_hist");
+  s.dec_ctl = d.alloc((size_t)kVMax * 2 * 4 * 4, "attn.dec_ctl");
+  s.dec_sel = d.alloc((size_t)kVMax * 2 * 2048 * 4, "attn.dec_sel");
+  s.dec_cand = AS((size_t)kVMax * 2 * o.dec_cand_cap * 8, "attn.dec_cand");
+  s.cand_list = d.alloc((size_t)8 * kCandBlocks * 4, "attn.cand_list");
   s.cand_mask = AS((size_t)nmax * s.mask_words * 4, "attn.cand_mask");
   s.Qi = AS((size_t)nq2 * kIH * kID * 2, "attn.Qi");
   s.wq = AS((size_t)nq2 * kIH * 4, "attn.wq");
@@ -156,7 +157,7 @@ void init(State& s, const Options& o) {
   }
   s.ulist = AS((size_t)(nq2 / 2) * kUnionCap * 4, "attn.ulist");
   s.ucount = AS((size_t)(nq2 / 2) * 4, "attn.ucount");
-  s.dec_cnt = d.alloc(64, "attn.dec_cnt");
+  s.dec_cnt = d.alloc(8 * 64, "attn.dec_cnt");
 }
 
 std::vector<StateSpan> persistent_state(const State& s, int pos) {
@@ -189,6 +190,15 @@ void encode_kv_window(Enc& e, State& s, int L, const Buffer& kv, const Buffer& n
   e.set_pipeline(p_kv);
   e.set_buffer(0, kv); e.set_buffer(1, norm_w); e.set_buffer(2, tab_of(s, L));
   e.set_buffer(3, n == 1 ? s.win[L] : s.chunk_kv); e.set_value(4, a);
+  e.dispatch_groups(n, 1, 1, 128);
+}
+
+void encode_kv_window_to(Enc& e, State& s, int L, const Buffer& kv, const Buffer& norm_w, const Buffer& dst, int start, int n) {
+  static void* p_kv = Device::get().pipeline("attn_kv_window");
+  KvArgs a{start, n, 0, s.opt.actq ? 1 : 0};
+  e.set_pipeline(p_kv);
+  e.set_buffer(0, kv); e.set_buffer(1, norm_w); e.set_buffer(2, tab_of(s, L));
+  e.set_buffer(3, dst); e.set_value(4, a);
   e.dispatch_groups(n, 1, 1, 128);
 }
 
@@ -296,6 +306,134 @@ void encode_index_decode(Enc& e, State& s, int L, const Buffer& iq, const Buffer
     e.dispatch_groups(1, 1, 1, 1024);
   }
   e.barrier();
+}
+
+void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer& iw, int start, int n) {
+  const int r = ratio_of(L), sl = src_slot(kv_source_of(L));
+  const bool lm = uses_cand(L), cs = is_cand_source(L);
+  static void* p_dec2_l = Device::get().pipeline("attn_idx_score_dec2_list");
+  static void* p_dec2 = Device::get().pipeline("attn_idx_score_dec2");
+  static void* p_comp = Device::get().pipeline("attn_topk_compact");
+  static void* p_fin = Device::get().pipeline("attn_topk_final");
+  const size_t sc_stride = (size_t)(s.opt.max_pos + kRowPad) * 4;
+  const int max_blocks = (s.opt.max_pos + kCandBS - 1) / kCandBS;
+  const size_t bsc_stride = (size_t)(max_blocks + kRowPad) * 4;
+  const size_t hist_stride = (size_t)2 * 4096 * 4;
+  const size_t ctl_stride = (size_t)2 * 4 * 4;
+  const size_t sel_stride = (size_t)2 * 2048 * 4;
+  const size_t cand_stride = (size_t)2 * s.opt.dec_cand_cap * 8;
+  const int len0 = (start + 1) / r;
+  if (s.opt.dec_fast_index && len0 > 0 && n <= 8) {
+    // Stage 1: score all n tokens concurrently into per-token scratch slices (1 barrier instead of n).
+    for (int t = 0; t < n; t++) {
+      const int pos = start + t;
+      const int len = (pos + 1) / r;
+      const int nblocks = (len + kCandBS - 1) / kCandBS;
+      const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
+      const int tpt = lm ? 4 : 16, tiles = (nvirt + 63) / 64;
+      const Buffer iq_t = iq.sub((size_t)t * kIH * kID * 4, (size_t)kIH * kID * 4);
+      const Buffer iw_t = iw.sub((size_t)t * kIH * 4, (size_t)kIH * 4);
+      const Buffer cand_t = s.cand_list.sub((size_t)t * kCandBlocks * 4, (size_t)kCandBlocks * 4);
+      const Buffer sc_t = s.dec_scores.sub((size_t)t * sc_stride, sc_stride);
+      const Buffer bsc_t = s.dec_bscores.sub((size_t)t * bsc_stride, bsc_stride);
+      const Buffer h_t = s.dec_hist.sub((size_t)t * hist_stride, hist_stride);
+      IdxDec2Args a{pos, len, nvirt, s.opt.actq ? 1 : 0, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad};
+      e.set_pipeline(lm ? p_dec2_l : p_dec2);
+      e.set_buffer(0, iq_t); e.set_buffer(1, iw_t); e.set_buffer(2, tab_of(s, L)); e.set_buffer(3, s.ikey[sl]);
+      e.set_buffer(4, sc_t);
+      if (lm) e.set_buffer(5, cand_t); else e.set_buffer(5, bsc_t);
+      e.set_buffer(6, h_t.sub(0, 4096 * 4));
+      e.set_buffer(7, h_t.sub(4096 * 4, 4096 * 4)); e.set_value(8, a);
+      e.dispatch_groups((tiles + tpt - 1) / tpt, 1, 1, 128);
+    }
+    e.barrier();
+    // Stage 2: compact all n tokens concurrently.
+    const int per_tg = 4096;
+    for (int t = 0; t < n; t++) {
+      const int pos = start + t;
+      const int len = (pos + 1) / r;
+      const int nblocks = (len + kCandBS - 1) / kCandBS;
+      const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
+      const Buffer sc_t = s.dec_scores.sub((size_t)t * sc_stride, sc_stride);
+      const Buffer bsc_t = s.dec_bscores.sub((size_t)t * bsc_stride, bsc_stride);
+      const Buffer h_t = s.dec_hist.sub((size_t)t * hist_stride, hist_stride);
+      const Buffer ctl_t = s.dec_ctl.sub((size_t)t * ctl_stride, ctl_stride);
+      const Buffer sel_t = s.dec_sel.sub((size_t)t * sel_stride, sel_stride);
+      const Buffer cnd_t = s.dec_cand.sub((size_t)t * cand_stride, cand_stride);
+      auto compact = [&](int p, const Buffer& sc, int nn, int k) {
+        CompactArgs c{nn, k, s.opt.dec_cand_cap, per_tg};
+        e.set_pipeline(p_comp);
+        e.set_buffer(0, sc); e.set_buffer(1, h_t.sub((size_t)p * 4096 * 4, 4096 * 4));
+        e.set_buffer(2, ctl_t.sub((size_t)p * 16, 16)); e.set_buffer(3, sel_t.sub((size_t)p * 2048 * 4, 2048 * 4));
+        e.set_buffer(4, cnd_t.sub((size_t)p * s.opt.dec_cand_cap * 8, (size_t)s.opt.dec_cand_cap * 8)); e.set_value(5, c);
+        e.dispatch_groups((nn + per_tg - 1) / per_tg, 1, 1, 256);
+      };
+      compact(0, sc_t, nvirt, kTopk);
+      if (cs) compact(1, bsc_t, nblocks, kCandBlocks);
+    }
+    e.barrier();
+    // Stage 3: final top-k selection for all n tokens concurrently on n GPU cores.
+    for (int t = 0; t < n; t++) {
+      const int pos = start + t;
+      const int len = (pos + 1) / r;
+      const int nblocks = (len + kCandBS - 1) / kCandBS;
+      const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
+      const Buffer topk_t = s.topk.sub((size_t)t * kTopk * 4, (size_t)kTopk * 4);
+      const Buffer cand_t = s.cand_list.sub((size_t)t * kCandBlocks * 4, (size_t)kCandBlocks * 4);
+      const Buffer sc_t = s.dec_scores.sub((size_t)t * sc_stride, sc_stride);
+      const Buffer bsc_t = s.dec_bscores.sub((size_t)t * bsc_stride, bsc_stride);
+      const Buffer h_t = s.dec_hist.sub((size_t)t * hist_stride, hist_stride);
+      const Buffer ctl_t = s.dec_ctl.sub((size_t)t * ctl_stride, ctl_stride);
+      const Buffer sel_t = s.dec_sel.sub((size_t)t * sel_stride, sel_stride);
+      const Buffer cnd_t = s.dec_cand.sub((size_t)t * cand_stride, cand_stride);
+      auto fin = [&](int p, const Buffer& sc, int nn, int k, const Buffer& out) {
+        FinalArgs f{nn, k, (p == 0 && lm) ? 1 : 0};
+        e.set_pipeline(p_fin);
+        e.set_buffer(0, sc); e.set_buffer(1, h_t.sub((size_t)p * 4096 * 4, 4096 * 4));
+        e.set_buffer(2, ctl_t.sub((size_t)p * 16, 16)); e.set_buffer(3, sel_t.sub((size_t)p * 2048 * 4, 2048 * 4));
+        e.set_buffer(4, cnd_t.sub((size_t)p * s.opt.dec_cand_cap * 8, (size_t)s.opt.dec_cand_cap * 8));
+        e.set_buffer(5, cand_t); e.set_buffer(6, out); e.set_value(7, f);
+        e.dispatch_groups(1, 1, 1, 1024);
+      };
+      fin(0, sc_t, nvirt, kTopk, topk_t);
+      if (cs) fin(1, bsc_t, nblocks, kCandBlocks, cand_t);
+    }
+    e.barrier();
+    return;
+  }
+  for (int t = 0; t < n; t++) {
+    const int pos = start + t;
+    const int len = (pos + 1) / r;
+    const int nblocks = (len + kCandBS - 1) / kCandBS;
+    const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
+    const Buffer iq_t = iq.sub((size_t)t * kIH * kID * 4, (size_t)kIH * kID * 4);
+    const Buffer iw_t = iw.sub((size_t)t * kIH * 4, (size_t)kIH * 4);
+    const Buffer topk_t = s.topk.sub((size_t)t * kTopk * 4, (size_t)kTopk * 4);
+    const Buffer cand_t = s.cand_list.sub((size_t)t * kCandBlocks * 4, (size_t)kCandBlocks * 4);
+    if (nvirt > 0) {
+      const int tpt = 16;
+      IdxDecArgs a{pos, len, nvirt, lm ? 1 : 0, s.opt.actq ? 1 : 0, tpt, cs ? 1 : 0};
+      int tiles = (nvirt + 63) / 64;
+      e.set_pipeline("attn_idx_score_dec");
+      e.set_buffer(0, iq_t); e.set_buffer(1, iw_t); e.set_buffer(2, tab_of(s, L)); e.set_buffer(3, s.ikey[sl]);
+      e.set_buffer(4, cand_t); e.set_buffer(5, s.dec_scores); e.set_buffer(6, s.dec_bscores); e.set_value(7, a);
+      e.dispatch_groups((tiles + tpt - 1) / tpt, 1, 1, 128);
+      e.barrier();
+    }
+    {
+      TopkArgs a{nvirt, kTopk, lm ? 1 : 0};
+      e.set_pipeline("attn_topk_dec");
+      e.set_buffer(0, s.dec_scores); e.set_buffer(1, cand_t); e.set_buffer(2, topk_t); e.set_value(3, a);
+      e.dispatch_groups(1, 1, 1, 1024);
+    }
+    if (cs) {
+      TopkArgs a{nblocks, kCandBlocks, 0};
+      e.set_pipeline("attn_topk_dec");
+      e.set_buffer(0, s.dec_bscores); e.set_buffer(1, cand_t); e.set_buffer(2, cand_t); e.set_value(3, a);
+      e.dispatch_groups(1, 1, 1, 1024);
+    }
+    e.barrier();
+  }
 }
 
 void encode_index_prefill(Enc& e, State& s, int L, const Buffer& iq, const Buffer& iw, int start, int n) {
@@ -528,6 +666,59 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
     e.dispatch_groups(kH / hg, 1, n, hg == 16 ? 256 : 128);
   }
   e.barrier();
+}
+
+void encode_sparse_verify(Enc& e, State& s, int L, const Buffer& q, const Buffer& chunk_kv, const Buffer& sinks,
+                          const Buffer& out, int start, int n, bool fused_combine) {
+  const int r = ratio_of(L);
+  const int ntop = r ? kTopk : 0;
+  const int R = kWin + ntop;
+  const Buffer& ckv = r ? s.ckv[src_slot(kv_source_of(L))] : s.win[L];
+  static void* p_sp_h8 = Device::get().pipeline("attn_sparse_h8");
+  static void* p_sp_h16 = Device::get().pipeline("attn_sparse_h16");
+  static void* p_sp_lc8 = Device::get().pipeline("attn_sparse_lc_h8");
+  static void* p_sp_lc16 = Device::get().pipeline("attn_sparse_lc_h16");
+  static void* p_comb = Device::get().pipeline("attn_sparse_combine");
+  const int rps = std::max(16, s.opt.dec_rows_split / 16 * 16);
+  const int splits = (R + rps - 1) / rps;
+  const int hg = s.opt.dec_heads_tg == 16 ? 16 : 8;
+  const bool lc = fused_combine && splits > 1;
+  const float scale = 1.0f / std::sqrt((float)kD);
+  const int max_splits = (kWin + kTopk + 15) / 16;
+  const size_t part_stride = (size_t)max_splits * kH * kD * 4;
+  const size_t ml_stride = (size_t)max_splits * kH * 8;
+  // Concurrent across all n tokens (each token uses its own part/ml/dec_cnt slice; 1 barrier instead of n).
+  for (int t = 0; t < n; t++) {
+    const int pos = start + t;
+    const Buffer q_t = q.sub((size_t)t * kH * kD * 4, (size_t)kH * kD * 4);
+    const Buffer out_t = out.sub((size_t)t * kH * kD * 4, (size_t)kH * kD * 4);
+    const Buffer topk_t = s.topk.sub((size_t)t * kTopk * 4, (size_t)kTopk * 4);
+    const Buffer part_t = s.part.sub((size_t)t * part_stride, part_stride);
+    const Buffer ml_t = s.ml.sub((size_t)t * ml_stride, ml_stride);
+    const Buffer cnt_t = s.dec_cnt.sub((size_t)t * 64, 64);
+    SparseArgs a{pos, 1, start, ntop, splits, rps, scale};
+    e.set_pipeline(lc ? (hg == 16 ? p_sp_lc16 : p_sp_lc8) : (hg == 16 ? p_sp_h16 : p_sp_h8));
+    e.set_buffer(0, q_t); e.set_buffer(1, s.win[L]); e.set_buffer(2, chunk_kv); e.set_buffer(3, ckv);
+    e.set_buffer(4, topk_t); e.set_buffer(5, sinks); e.set_buffer(6, tab_of(s, L)); e.set_buffer(7, out_t);
+    e.set_buffer(8, part_t); e.set_buffer(9, ml_t); e.set_value(10, a);
+    if (lc) { e.set_buffer(11, cnt_t); e.set_buffer(12, part_t); e.set_buffer(13, ml_t); }
+    e.dispatch_groups(kH / hg, splits, 1, hg == 16 ? 256 : 128);
+  }
+  e.barrier();
+  if (!lc) {
+    for (int t = 0; t < n; t++) {
+      const int pos = start + t;
+      const Buffer out_t = out.sub((size_t)t * kH * kD * 4, (size_t)kH * kD * 4);
+      const Buffer part_t = s.part.sub((size_t)t * part_stride, part_stride);
+      const Buffer ml_t = s.ml.sub((size_t)t * ml_stride, ml_stride);
+      CombArgs c{pos, splits};
+      e.set_pipeline(p_comb);
+      e.set_buffer(0, part_t); e.set_buffer(1, ml_t); e.set_buffer(2, sinks); e.set_buffer(3, tab_of(s, L));
+      e.set_buffer(4, out_t); e.set_value(5, c);
+      e.dispatch_groups(kH, 1, 1, 128);
+    }
+    e.barrier();
+  }
 }
 
 void encode_window_commit(Enc& e, State& s, int L, int start, int n) {

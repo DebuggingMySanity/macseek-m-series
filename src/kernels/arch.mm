@@ -18,7 +18,7 @@ struct EmbedParams { uint32_t n_tokens, row_stride, copies, dim; };
 struct SampleParams { uint32_t V, n_groups, chunk; float inv_temp; uint32_t seed_lo, seed_hi, gumbel, k; };
 struct NormParams { uint32_t n_rows, dim; float eps; uint32_t has_weight, in_stride, out_stride; };
 
-constexpr int kCounterHc = 0, kCounterRouter = 1, kCounterRows = 64;
+constexpr int kCounterHc = 0, kCounterRouter = 8, kCounterRows = 64;
 constexpr int kHcMaxGroups = 64;
 constexpr int kArgmaxGroups = 64, kTopkGroups = 32, kSampleT = 1024;
 
@@ -63,9 +63,9 @@ Scratch Scratch::create(int max_tokens, int max_rows) {
   Scratch s;
   s.max_tokens = max_tokens;
   s.max_rows = max_rows;
-  s.hc_part = d.alloc(kHcMaxGroups * 32 * 4, "arch.hc_part");
+  s.hc_part = d.alloc(8 * kHcMaxGroups * 32 * 4, "arch.hc_part");
   s.counters = d.alloc((size_t)(kCounterRows + 2 * max_rows) * 4, "arch.counters");
-  s.router_logits = d.alloc(kExperts * 4, "arch.router_logits");
+  s.router_logits = d.alloc(8 * kExperts * 4, "arch.router_logits");
   s.rstd = d.alloc((size_t)max_tokens * 4, "arch.rstd");
   s.gate = d.alloc((size_t)max_tokens * 16, "arch.gate");
   size_t argmax_b = (size_t)max_rows * kArgmaxGroups * 8;
@@ -93,24 +93,23 @@ void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s) {
              has_pre ? 1u : 0u, safe ? 1u : 0u, 1u};
   const Buffer h_new = has_post ? a.h_out : a.h_in;
   HcMode mode = hc_mode();
-  if (a.n == 1 && mode != HcMode::Rows) {
+  if ((a.n == 1 || (a.exact_verify && a.n <= 8)) && mode != HcMode::Rows) {
+    ARCH_PSO(p_step_n, "arch_hc_step_n");
+    const bool multi = a.n > 1;
     const uint32_t chunk = hc_threads();
     P.n_groups = kDim / chunk;
-    P.fused = mode == HcMode::Fused ? 1u : 0u;
-    // mix-row splits (fused decode step, h_out a different buffer than h_in: other splits read h_in while split 0
-    // writes h_out). Bit-identical to 1 split; nv = (kDim/4)/n_groups is fixed regardless of T.
+    P.fused = (multi ? 1u : (mode == HcMode::Fused ? 1u : 0u)) | (a.broadcast_mix_prev ? 2u : 0u);
     int S = a.row_splits > 0 ? a.row_splits : options().hc_row_splits;
     const bool inplace = has_post && a.h_in.buf == a.h_out.buf && a.h_in.off == a.h_out.off;
     P.safe_inplace = (safe && inplace) ? 1u : 0u;
-    if (S < 1 || 24 % S != 0 || !has_mixes || inplace || mode != HcMode::Fused) S = 1;
+    if (S < 1 || 24 % S != 0 || !has_mixes || inplace || (!multi && mode != HcMode::Fused)) S = 1;
     P.row_splits = (uint32_t)S;
-    // Size threadgroup to match rows/split (0 idle simdgroups) while keeping 10 fixed dim-chunks for bit-exactness.
     uint32_t T = chunk;
     if (S > 1 && has_mixes && !inplace) {
       uint32_t rows_per_split = 24u / (uint32_t)S;
       T = std::min(chunk, std::max(128u, rows_per_split * 32u));
     }
-    e.set_pipeline(p_step);
+    e.set_pipeline(multi ? p_step_n : p_step);
     e.set_buffer(0, a.h_in);
     e.set_buffer(1, has_post ? a.h_out : s.dummy);
     e.set_buffer(2, or_dummy(a.x_sub, s));
@@ -124,8 +123,8 @@ void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s) {
     e.set_buffer(10, s.hc_part);
     e.set_buffer(11, counter(s, kCounterHc));
     e.set_value(12, P);
-    e.dispatch_groups(P.n_groups * P.row_splits, 1, 1, T);
-    if (mode == HcMode::Split) {
+    e.dispatch_groups(P.n_groups * P.row_splits * (multi ? (uint32_t)a.n : 1u), 1, 1, T);
+    if (!multi && mode == HcMode::Split) {
       e.barrier();
       e.set_pipeline(p_fin);
       e.set_buffer(0, s.hc_part);
@@ -194,6 +193,25 @@ void encode_router_fused(Enc& e, Buffer x, Buffer W, Buffer bias, Buffer ids, Bu
   uint32_t rows = kExperts / G;
   uint32_t T = std::min<uint32_t>(256, std::max<uint32_t>(32, rows * 32));
   e.dispatch_groups(G, 1, 1, T);
+}
+
+void encode_router_fused_n(Enc& e, Buffer x, Buffer W, Buffer bias, Buffer ids, Buffer w, int n, const Scratch& s, bool bf16) {
+  if (n == 1) { encode_router_fused(e, x, W, bias, ids, w, s, bf16); return; }
+  if (n < 1 || n > 8) { fprintf(stderr, "arch: router_fused_n n=%d out of [1..8]\n", n); abort(); }
+  ARCH_PSO(p_f32_n, "arch_router_fused_f32_n");
+  ARCH_PSO(p_bf16_n, "arch_router_fused_bf16_n");
+  const uint32_t G = std::min<uint32_t>(48u, router_groups());  // rows >= 8 so all 8 simdgroups stay busy (T=256)
+  RouterParams P{(uint32_t)n, G, kRouteScale, 0};
+  e.set_pipeline(bf16 ? p_bf16_n : p_f32_n);
+  e.set_buffer(0, x);
+  e.set_buffer(1, W);
+  e.set_buffer(2, bias);
+  e.set_buffer(3, s.router_logits);
+  e.set_buffer(4, ids);
+  e.set_buffer(5, w);
+  e.set_buffer(6, counter(s, kCounterRouter));
+  e.set_value(7, P);
+  e.dispatch_groups(G, 1, 1, 256);
 }
 
 void encode_router_topk(Enc& e, Buffer logits, Buffer bias, Buffer ids, Buffer w, int n) {

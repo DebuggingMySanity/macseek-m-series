@@ -114,12 +114,17 @@ void encode_layer(Enc& e, State& s, const LayerIO& io, int start, int n);
 
 // ---- building blocks (used by encode_layer; exposed for tests / benchmarks) ----
 void encode_kv_window(Enc& e, State& s, int layer, const Buffer& kv, const Buffer& norm_w, int start, int n);
+// Write n KV rows (start..start+n-1) into explicit staging buffer `dst` (half[n][512]) without touching win[layer].
+void encode_kv_window_to(Enc& e, State& s, int layer, const Buffer& kv, const Buffer& norm_w, const Buffer& dst, int start, int n);
 void encode_compress(Enc& e, State& s, int layer, const LayerIO& io, int start, int n, bool barrier_after = true);
 // hook (optional): called inside the latency-bound stages (after the compaction and after the final select dispatches,
 // before their barriers) so a caller can put independent background work next to them (stage 0, 1).
 using StageHook = std::function<void(int stage)>;
 void encode_index_decode(Enc& e, State& s, int layer, const Buffer& iq, const Buffer& iw, int pos,
                          const StageHook& hook = {});
+// Exact multi-token decode indexer (n in 1..8): bit-identical to n calls of encode_index_decode, writing topk[t] and
+// cand_list[t] for each t = 0..n-1.
+void encode_index_verify(Enc& e, State& s, int layer, const Buffer& iq, const Buffer& iw, int start, int n);
 void encode_index_prefill(Enc& e, State& s, int layer, const Buffer& iq, const Buffer& iw, int start, int n);
 // fused_combine (decode only): the split-K combine runs in the last threadgroup of each head group (one dispatch,
 // bit-identical output; MACSEEK_DEC_COMBINE via ds41 DecOptions).
@@ -127,6 +132,10 @@ void encode_index_prefill(Enc& e, State& s, int layer, const Buffer& iq, const B
 // before their barriers.
 void encode_sparse(Enc& e, State& s, int layer, const Buffer& q, const Buffer& sinks, const Buffer& out, int start, int n,
                    bool fused_combine = false, const StageHook& hook = {});
+// Exact multi-token decode sparse attention (n in 1..8): reads ring for wp < start and chunk_kv for wp >= start,
+// using identical split-K combine per token t = 0..n-1 (bit-identical to n sequential decode calls).
+void encode_sparse_verify(Enc& e, State& s, int layer, const Buffer& q, const Buffer& chunk_kv, const Buffer& sinks,
+                          const Buffer& out, int start, int n, bool fused_combine = true);
 void encode_window_commit(Enc& e, State& s, int layer, int start, int n);
 // in-place quant-dequant simulation on f32 x[n] (n multiple of the block): mode 0 fp8 e4m3/ue8m0-32,
 // 1 fp4 e2m1/ue8m0-32, 2 fp4 e2m1/e4m3-16

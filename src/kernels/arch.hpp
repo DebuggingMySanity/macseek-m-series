@@ -68,6 +68,8 @@ struct HcStep {
   int n = 1;
   int row_splits = 0;          // decode fused step: threadgroups per dim chunk (0 = Options::hc_row_splits). Needs
                                // h_out != h_in when there is an x_sub (falls back to 1 otherwise). Bit-identical.
+  bool exact_verify = false;   // for n in 2..8: run 2D-grid arch_hc_step_n (bit-identical to n single-token decodes)
+  bool broadcast_mix_prev = false; // when exact_verify: mix_prev is [24] shared across all n tokens (layer 0)
 };
 // Decode (n == 1) mode: MACSEEK_ARCH_HC = fused (default, 1 dispatch) | split (2) | rows (2).
 // Prefill (n > 1): post/pre kernel + mixes GEMM (simdgroup MMA for n >= 8, MACSEEK_ARCH_HC_PREFILL=rows to force
@@ -81,6 +83,8 @@ void encode_hc_mean(Enc& e, Buffer h, Buffer out, int n);  // out[t][d] = mean_j
 // ids int32 [6], w f32 [6] (descending by score+bias). Shared storage: CPU reads ids via Buffer::cpu() once the GPU
 // work is complete (use a split command buffer / MTLSharedEvent for mid-token expert fetch).
 void encode_router_fused(Enc& e, Buffer x, Buffer W, Buffer bias, Buffer ids, Buffer w, const Scratch& s, bool bf16 = false);
+// Exact multi-token fused router (n in 1..8): reads W once, bit-identical to n calls of encode_router_fused.
+void encode_router_fused_n(Enc& e, Buffer x, Buffer W, Buffer bias, Buffer ids, Buffer w, int n, const Scratch& s, bool bf16 = false);
 // From precomputed logits [n][384] (any n).
 void encode_router_topk(Enc& e, Buffer logits, Buffer bias, Buffer ids, Buffer w, int n);
 // Prefill grouped-GEMM routing tables, deterministic: entries (t,k) = t*6+k sorted by expert, then entry index.

@@ -173,6 +173,122 @@ kernel void arch_hc_step_finalize(device const float* part [[buffer(0)]],
   arch_hc_tail(part, x_out, norm_w, mix_out, scale, base, p, tid, T, sg, lane, red);
 }
 
+// Exact multi-token decode step (n <= 8): 2D grid (n_groups * S, n, 1), bit-identical to n calls of arch_hc_step.
+// p.fused bit 1 = broadcast mix_prev (layer 0 shared identity mix across all n tokens).
+kernel void arch_hc_step_n(device const float* h_in [[buffer(0)]],
+                           device float* h_out [[buffer(1)]],
+                           device const float* x_sub [[buffer(2)]],
+                           device const float* mix_prev [[buffer(3)]],
+                           device const float* fn [[buffer(4)]],
+                           device const float* scale [[buffer(5)]],
+                           device const float* base [[buffer(6)]],
+                           device const float* norm_w [[buffer(7)]],
+                           coherent(device) device float* x_out [[buffer(8)]],
+                           device float* mix_out [[buffer(9)]],
+                           coherent(device) device float* part [[buffer(10)]],
+                           device atomic_uint* counter [[buffer(11)]],
+                           constant ArchHcParams& p [[buffer(12)]],
+                           uint tg_flat [[threadgroup_position_in_grid]],
+                           ushort tid [[thread_position_in_threadgroup]],
+                           ushort T [[threads_per_threadgroup]],
+                           ushort sg [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]]) {
+  const uint S = max(1u, p.row_splits);
+  const uint tg_per_tok = p.n_groups * S;
+  const uint tok = tg_flat / tg_per_tok;
+  const uint tgi = tg_flat - tok * tg_per_tok;
+  const bool bcast_mix = (p.fused & 2u) != 0;
+  h_in += (ulong)tok * ARCH_HCD;
+  h_out += (ulong)tok * ARCH_HCD;
+  x_sub += (ulong)tok * ARCH_DIM;
+  if (!bcast_mix) mix_prev += (ulong)tok * ARCH_MIX;
+  x_out += (ulong)tok * ARCH_DIM;
+  mix_out += (ulong)tok * ARCH_MIX;
+  part += (ulong)tok * p.n_groups * ARCH_PART_STRIDE;
+  counter += tok;
+
+  threadgroup float red[32];
+  threadgroup uint flag;
+  const ushort nsg = T / 32;
+  const uint g = tgi / S, sp = tgi - g * S;
+  const uint r0 = sp * ARCH_MIX / S, r1 = (sp + 1) * ARCH_MIX / S;
+  const bool main_split = sp == 0;
+  const uint nv = (ARCH_DIM / 4) / p.n_groups;
+  const uint d0v = g * nv;
+  float pre[4], post[4], comb[16];
+  for (uint i = 0; i < 4; i++) { pre[i] = mix_prev[i]; post[i] = mix_prev[4 + i]; }
+  for (uint i = 0; i < 16; i++) comb[i] = mix_prev[8 + i];
+  device const float4* h4 = (device const float4*)h_in;
+  device const float4* x4 = (device const float4*)x_sub;
+  device const float4* f4 = (device const float4*)fn;
+  constexpr uint MAXQ = 6;
+  float acc[MAXQ] = {0, 0, 0, 0, 0, 0};
+  float ssh = 0.0f, ssx = 0.0f;
+  for (uint c = lane; c < nv; c += 32) {
+    const uint dv = d0v + c;
+    float4 hn[4];
+    for (uint j = 0; j < 4; j++) hn[j] = h4[j * (ARCH_DIM / 4) + dv];
+    if (p.has_post) {
+      float4 xs = x4[dv];
+      float4 r[4];
+      for (uint i = 0; i < 4; i++) {
+        float4 a = post[i] * xs;
+        for (uint j = 0; j < 4; j++) a += comb[4 * j + i] * hn[j];
+        r[i] = a;
+      }
+      for (uint i = 0; i < 4; i++) hn[i] = r[i];
+    }
+    if (p.has_mixes) {
+      for (uint q = 0; q < MAXQ; q++) {
+        uint r = r0 + sg + q * nsg;
+        if (r >= r1) break;
+        float a = 0.0f;
+        for (uint j = 0; j < 4; j++) a += dot(f4[r * (ARCH_HCD / 4) + j * (ARCH_DIM / 4) + dv], hn[j]);
+        acc[q] += a;
+      }
+    }
+    if (sg == 0 && main_split) {
+      if (p.has_post && !p.safe_inplace)
+        for (uint i = 0; i < 4; i++) ((device float4*)h_out)[i * (ARCH_DIM / 4) + dv] = hn[i];
+      float4 xp = pre[0] * hn[0] + pre[1] * hn[1] + pre[2] * hn[2] + pre[3] * hn[3];
+      if (p.has_pre) ((coherent(device) device float4*)x_out)[dv] = xp;
+      ssh += dot(hn[0], hn[0]) + dot(hn[1], hn[1]) + dot(hn[2], hn[2]) + dot(hn[3], hn[3]);
+      ssx += dot(xp, xp);
+    }
+  }
+  if (p.has_post && p.safe_inplace) {
+    threadgroup_barrier(mem_flags::mem_none);
+    if (sg == 0 && main_split)
+      for (uint c = lane; c < nv; c += 32) {
+        const uint dv = d0v + c;
+        float4 hn[4];
+        for (uint j = 0; j < 4; j++) hn[j] = h4[j * (ARCH_DIM / 4) + dv];
+        float4 xs = x4[dv];
+        for (uint i = 0; i < 4; i++) {
+          float4 a = post[i] * xs;
+          for (uint j = 0; j < 4; j++) a += comb[4 * j + i] * hn[j];
+          ((device float4*)h_out)[i * (ARCH_DIM / 4) + dv] = a;
+        }
+      }
+  }
+  if (p.has_mixes) {
+    for (uint q = 0; q < MAXQ; q++) {
+      uint r = r0 + sg + q * nsg;
+      if (r >= r1) break;
+      float v = simd_sum(acc[q]);
+      if (lane == 0) part[g * ARCH_PART_STRIDE + r] = v;
+    }
+  }
+  if (sg == 0 && main_split) {
+    ssh = simd_sum(ssh);
+    ssx = simd_sum(ssx);
+    if (lane == 0) { part[g * ARCH_PART_STRIDE + 24] = ssh; part[g * ARCH_PART_STRIDE + 25] = ssx; }
+  }
+  if (!arch_last_group(counter, p.n_groups * S, tid, &flag)) return;
+  arch_hc_tail(part, x_out, norm_w, mix_out, scale, base, p, tid, T, sg, lane, red);
+  arch_reset_counter(counter, tid);
+}
+
 // Prefill step part 1: one threadgroup per token. hc_post (optional) + hc_pre + RMSNorm; writes rstd_h[t] =
 // rsqrt(mean(h_new^2) + eps) for the mixes kernel. h_out may alias h_in.
 kernel void arch_hc_post_pre_n(device const float* h_in [[buffer(0)]],
