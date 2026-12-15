@@ -58,8 +58,11 @@ class LfuPolicy : public EvictionPolicy {
  public:
   LfuPolicy(double decay, uint64_t period, int sample) : decay_(decay), period_(period ? period : 1), sample_(sample) {}
   void init(const std::vector<int>& cls, int n_classes, int n_keys) override {
+    cls_ = cls;
     count_.assign(n_keys, 0.0); slot_key_.assign(cls.size(), ~0u); last_.assign(cls.size(), 0);
     cold_.assign(cls.size(), 0);
+    cprev_.assign(cls.size(), -1); cnext_.assign(cls.size(), -1);
+    chead_.assign(n_classes, -1); ctail_.assign(n_classes, -1);
     layer_w_.assign(64, 1.0);
     n_exp_ = n_keys > 0 && n_keys % 40 == 0 ? n_keys / 40 : 384;
     members_.assign(n_classes, {});
@@ -71,21 +74,25 @@ class LfuPolicy : public EvictionPolicy {
       layer_w_[layer] = w;
     }
   }
-  void on_insert(int s, uint32_t k) override { slot_key_[s] = k; last_[s] = ++tick_; cold_[s] = 0; }
-  void on_insert_cold(int s, uint32_t k) override { slot_key_[s] = k; last_[s] = ++tick_; cold_[s] = 1; }
+  void on_insert(int s, uint32_t k) override { unlink_cold(s); slot_key_[s] = k; last_[s] = ++tick_; }
+  void on_insert_cold(int s, uint32_t k) override {
+    slot_key_[s] = k; last_[s] = ++tick_;
+    link_cold_tail(s);
+  }
   void on_access(int s, uint32_t k) override {
-    slot_key_[s] = k; last_[s] = ++tick_; cold_[s] = 0;
+    unlink_cold(s);
+    slot_key_[s] = k; last_[s] = ++tick_;
     const uint32_t l = k / n_exp_;
     count_[k] += (l < layer_w_.size() ? layer_w_[l] : 1.0);
     if (++accesses_ % period_ == 0) for (double& c : count_) c *= decay_;   // aging: old popularity fades
   }
-  void on_evict(int s, uint32_t) override { slot_key_[s] = ~0u; cold_[s] = 0; }
+  void on_evict(int s, uint32_t) override { unlink_cold(s); slot_key_[s] = ~0u; }
   int victim(int c, bool (*ok)(const void*, int), const void* ctx) override {
     const auto& mem = members_[c];
     int best = -1; double bc = 0; uint64_t bl = 0;
     auto consider = [&](int s) {
       if (slot_key_[s] == ~0u || !ok(ctx, s)) return false;
-      // Unused speculative prefetches (cold_) are always preferred victims over accessed experts.
+      // Unused speculative prefetches (cold_) are preferred over accessed experts within the sample.
       double v = cold_[s] ? -1.0 : count_[slot_key_[s]];
       if (best < 0 || v < bc || (v == bc && last_[s] < bl)) { best = s; bc = v; bl = last_[s]; }
       return true;
@@ -103,7 +110,24 @@ class LfuPolicy : public EvictionPolicy {
     return best;
   }
  private:
+  void unlink_cold(int s) {
+    if (!cold_[s]) return;
+    int c = cls_[s];
+    if (cprev_[s] >= 0) cnext_[cprev_[s]] = cnext_[s]; else chead_[c] = cnext_[s];
+    if (cnext_[s] >= 0) cprev_[cnext_[s]] = cprev_[s]; else ctail_[c] = cprev_[s];
+    cprev_[s] = cnext_[s] = -1;
+    cold_[s] = 0;
+  }
+  void link_cold_tail(int s) {
+    unlink_cold(s);
+    int c = cls_[s];
+    cprev_[s] = ctail_[c]; cnext_[s] = -1;
+    if (ctail_[c] >= 0) cnext_[ctail_[c]] = s; else chead_[c] = s;
+    ctail_[c] = s;
+    cold_[s] = 1;
+  }
   double decay_; uint64_t period_, accesses_ = 0, tick_ = 0, rng_ = 0x9E3779B97F4A7C15ULL; int sample_;
+  std::vector<int> cls_, cprev_, cnext_, chead_, ctail_;
   std::vector<double> count_;
   std::vector<uint32_t> slot_key_;
   std::vector<uint64_t> last_;

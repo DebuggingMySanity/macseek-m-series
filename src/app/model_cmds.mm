@@ -139,6 +139,7 @@ int cmd_bench(int argc, char** argv) {
   // --verify-exact K: verify bit-exactness and wall-time of Model::verify_step(K) against ref_toks (both oracle & forced rollback)
   const int vex = std::stoi(arg(argc, argv, "--verify-exact", "0"));
   if (vex >= 2 && vex <= 8 && !st.empty()) {
+    m.warmup_verify(vex);
     for (int mode = 0; mode < 2; mode++) {  // mode 0 = oracle (100% hit), mode 1 = forced rollback at K/2
       load();
       int32_t tk = depth < (int)corpus.size() ? corpus[depth] : 1;
@@ -184,6 +185,7 @@ int cmd_bench(int argc, char** argv) {
   // --spec K: live end-to-end bit-exact speculative decoding with 4-tier PPM/occurrence-chained SpecDrafter
   const int spk = std::stoi(arg(argc, argv, "--spec", "0"));
   if (spk >= 2 && spk <= 8) {
+    m.warmup_verify(spk);
     load();
     ms::ds41::SpecDrafter::Options so; so.max_k = spk;
     so.use_bigram = std::stoi(arg(argc, argv, "--spec-bigram", "1")) != 0;
@@ -192,9 +194,11 @@ int cmd_bench(int argc, char** argv) {
     if (idx_n > 0) drafter.observe(corpus.data(), idx_n, false);
     drafter.mark_prompt_end();
     int32_t tk = depth < (int)corpus.size() ? corpus[depth] : 1;
+    float last_m = -1.f;
     for (int i = 0; i < warm; i++) {
-      drafter.observe_one(tk, true);
+      drafter.observe_one(tk, true, last_m);
       tk = m.decode(tk);
+      last_m = m.last_margin();
     }
     m.profile().reset();
     m.experts().reset_stats();
@@ -204,9 +208,9 @@ int cmd_bench(int argc, char** argv) {
     int steps = 0, spec_steps = 0;
     long drafts_prop = 0, drafts_acc = 0;
     while ((int)gen.size() < nd) {
-      drafter.observe_one(tk, true);
+      drafter.observe_one(tk, true, last_m);
       int32_t in_buf[8], out_buf[8];
-      float pred_p[8];
+      float pred_p[8], out_m[8];
       int tier = 0;
       int k = drafter.propose(tk, in_buf, tier, pred_p);
       int rem = nd - (int)gen.size();
@@ -215,9 +219,10 @@ int cmd_bench(int argc, char** argv) {
       ms::Timer tstep;
       if (k == 1) {
         out_buf[0] = m.decode(tk);
+        out_m[0] = m.last_margin();
         keep = 1;
       } else {
-        keep = m.verify_step(in_buf, k, out_buf);
+        keep = m.verify_step(in_buf, k, out_buf, out_m);
         spec_steps++;
         drafts_prop += (k - 1);
         drafts_acc += (keep - 1);
@@ -225,9 +230,10 @@ int cmd_bench(int argc, char** argv) {
       drafter.record_step(k, keep, tstep.ms(), tier, pred_p);
       for (int j = 0; j < keep && (int)gen.size() < nd; j++) {
         gen.push_back(out_buf[j]);
-        if (j + 1 < keep) drafter.observe_one(out_buf[j], true);
+        if (j + 1 < keep) drafter.observe_one(out_buf[j], true, out_m[j]);
       }
       tk = out_buf[keep - 1];
+      last_m = out_m[keep - 1];
       steps++;
     }
     double ms_tot = ts.ms();
@@ -238,11 +244,12 @@ int cmd_bench(int argc, char** argv) {
       vh = (vh ^ (uint32_t)gen[i]) * 1099511628211ull;
     }
     fprintf(stderr, "spec K=%d: %d/%d exact (hash %016llx vs %016llx) | %.3f tok/s (%.2f ms/tok, base %.3f tok/s, %.2fx) | "
-            "steps %d (spec %d) | drafts %ld/%ld (%.1f%%) | S4+ %ld/%ld S3 %ld/%ld Tri %ld/%ld Bi %ld/%ld | C[1,2,4,6]=%.1f,%.1f,%.1f,%.1f\n",
+            "steps %d (spec %d) | drafts %ld/%ld (%.1f%%) | S4+ %ld/%ld S3 %ld/%ld Rs %ld/%ld Tri %ld/%ld Bi %ld/%ld | C[1,2,4,6]=%.1f,%.1f,%.1f,%.1f\n",
             spk, nd - mis, nd, (unsigned long long)vh, (unsigned long long)th,
             nd / (ms_tot / 1e3), ms_tot / nd, nd / dec_s, (nd / (ms_tot / 1e3)) / (nd / dec_s),
             steps, spec_steps, drafts_acc, drafts_prop, drafts_prop ? 100.0 * drafts_acc / drafts_prop : 0.0,
             drafter.tier_hits(1), drafter.tier_props(1), drafter.tier_hits(2), drafter.tier_props(2),
+            drafter.tier_hits(5), drafter.tier_props(5),
             drafter.tier_hits(3), drafter.tier_props(3), drafter.tier_hits(4), drafter.tier_props(4),
             drafter.cost_ms(1), drafter.cost_ms(2), drafter.cost_ms(4), drafter.cost_ms(6));
     // Also run a warm n=1 bracket right after --spec so warm-cache comparison is 100% fair!

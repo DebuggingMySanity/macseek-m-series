@@ -23,7 +23,10 @@ IoPool::~IoPool() {
 
 void IoPool::submit(IoRequestPtr r) {
   r->remaining.store(r->chunks.size());
-  if (r->chunks.empty()) { if (r->on_done) r->on_done(*r); return; }
+  size_t gu_cnt = 0;
+  for (const auto& c : r->chunks) if (c.tag == 0) gu_cnt++;
+  r->gu_remaining.store(gu_cnt);
+  if (r->chunks.empty()) { if (r->on_gu_done) r->on_gu_done(); if (r->on_done) r->on_done(*r); return; }
   int p = r->priority ? 1 : 0;
   size_t n = r->chunks.size();
   {
@@ -41,6 +44,9 @@ void IoPool::submit(std::vector<IoRequestPtr>& rs) {
     std::lock_guard<std::mutex> g(mu_);
     for (auto& r : rs) {
       r->remaining.store(r->chunks.size());
+      size_t gu_cnt = 0;
+      for (const auto& c : r->chunks) if (c.tag == 0) gu_cnt++;
+      r->gu_remaining.store(gu_cnt);
       r->next = 0; r->queued = true;
       chunks += r->chunks.size();
       q_[r->priority ? 1 : 0].push_back(r);
@@ -124,6 +130,7 @@ void IoPool::run(int id) {
       else { r->bytes += (uint64_t)got; bytes_ += (uint64_t)got; }
       reads_++;
       if (r->on_chunk) r->on_chunk(*r, idx, dst, got);
+      if (c.tag == 0 && r->gu_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1 && r->on_gu_done) r->on_gu_done();
     }
     if (r->remaining.fetch_sub(1) == 1 && r->on_done) r->on_done(*r);
   }

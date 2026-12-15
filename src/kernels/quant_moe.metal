@@ -385,14 +385,13 @@ kernel void q_moe_down_s_b(device const float* h_s [[buffer(0)]], device float* 
   for (uint ib = kk * BPI + slot; ib < nb; ib += ks * BPI) {
     const ulong boff = (ulong)ib * QS::BB;
     if constexpr (QS::EXACT_DOT_B) {
-      _Pragma("unroll") for (int r = 0; r < NR; r++) {
-        typename QS::Block ud = QS::unpack(ds + roff[r] + boff, sub);
-        _Pragma("unroll") for (int t = 0; t < NT; t++) {
-          if (uint(t) < n) {
-            float4 xr[QS::X4];
-            QS::load_x(h_s + (ulong)t * a.inter + ib * QS::QK, sub, xr);
-            acc[r][t] = QS::dot_b(ud, xr, acc[r][t]);
-          }
+      typename QS::Block ud[NR];
+      _Pragma("unroll") for (int r = 0; r < NR; r++) ud[r] = QS::unpack(ds + roff[r] + boff, sub);
+      _Pragma("unroll") for (int t = 0; t < NT; t++) {
+        if (uint(t) < n) {
+          float4 xr[QS::X4];
+          QS::load_x(h_s + (ulong)t * a.inter + ib * QS::QK, sub, xr);
+          _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r][t] = QS::dot_b(ud[r], xr, acc[r][t]);
         }
       }
     } else {
@@ -459,67 +458,48 @@ kernel void q_moe_gu_t_r_2d(device const float* x [[buffer(0)]], device float* h
   q_gu_epilogue<NR>(ag, au, wts[tk_flat], row0, a.inter, h + (ulong)tk_flat * a.inter, red, rs, kk, ks, lane);
 }
 
-// Unique-expert deduplicated routed gate+up+SwiGLU: reads & unpacks each shared expert's gate+up weights ONCE across all
-// using tokens (nu==1 exact fast path, nu==2 low-reg fast path sharing load_x across NR+gate/up, nu>=3 chunked by 4).
+// Split unique-expert deduplicated routed gate+up+SwiGLU:
+//   u1 (NR=2, rsg=4): low-reg fast path for nu==1 experts (identical codegen/occupancy to n=1 q_moe_gu_t_r)
+//   uM (NR=1, rsg=8): low-reg dedup path for nu>=2 shared experts (1x weight unpack across all using tokens)
+// Both write disjoint (t, k) rows of h and run concurrently with zero barrier between them.
 template <typename QR, int NR>
-kernel void q_moe_gu_t_r_u(device const float* x [[buffer(0)]], device float* h [[buffer(1)]],
-                           constant QMoeArgs& a [[buffer(2)]], device const float* wts [[buffer(3)]],
-                           device const QDecUniqueGu* utbl [[buffer(4)]],
-                           threadgroup float* red [[threadgroup(0)]], uint tg [[threadgroup_position_in_grid]],
-                           ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
-                           ushort nsg [[simdgroups_per_threadgroup]]) {
+kernel void q_moe_gu_t_r_u1(device const float* x [[buffer(0)]], device float* h [[buffer(1)]],
+                            constant QMoeArgs& a [[buffer(2)]], device const float* wts [[buffer(3)]],
+                            device const QDecUniqueGu* utbl [[buffer(4)]],
+                            threadgroup float* red [[threadgroup(0)]], uint tg [[threadgroup_position_in_grid]],
+                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
+                            ushort nsg [[simdgroups_per_threadgroup]]) {
+  const uint u = tg / a.tiles;
+  if (utbl[u].n_uses != 1u) return;
+  const ushort ks = a.ksplit, kk = sg % ks, rs = sg / ks, rsg = nsg / ks;
+  const uint row0 = ((tg % a.tiles) * rsg + rs) * NR;
+  const uint pk = utbl[u].tk[0];
+  const uint t = pk >> 4, k = pk & 15u;
+  const uint tk_flat = t * a.n_routed + k;
+  float ag[NR], au[NR];
+  q_gu_rows<QR, NR>(utbl[u].g, utbl[u].u, a.rb_gu_r, a.inter, row0, x + (ulong)t * a.dim, a.dim, kk, ks, lane, ag, au);
+  q_gu_epilogue<NR>(ag, au, wts[tk_flat], row0, a.inter, h + (ulong)tk_flat * a.inter, red, rs, kk, ks, lane);
+}
+
+template <typename QR, int NR>
+kernel void q_moe_gu_t_r_uM(device const float* x [[buffer(0)]], device float* h [[buffer(1)]],
+                            constant QMoeArgs& a [[buffer(2)]], device const float* wts [[buffer(3)]],
+                            device const QDecUniqueGu* utbl [[buffer(4)]],
+                            threadgroup float* red [[threadgroup(0)]], uint tg [[threadgroup_position_in_grid]],
+                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
+                            ushort nsg [[simdgroups_per_threadgroup]]) {
   const uint u = tg / a.tiles;
   const uint nu = utbl[u].n_uses;
-  if (nu == 0) return;
+  if (nu < 2u) return;
   const ushort ks = a.ksplit, kk = sg % ks, rs = sg / ks, rsg = nsg / ks;
   const uint row0 = ((tg % a.tiles) * rsg + rs) * NR;
   device const uchar* g = utbl[u].g;
   device const uchar* up = utbl[u].u;
-  if (nu == 1) {
-    const uint pk = utbl[u].tk[0];
-    const uint t = pk >> 4, k = pk & 15u;
-    const uint tk_flat = t * a.n_routed + k;
-    float ag[NR], au[NR];
-    q_gu_rows<QR, NR>(g, up, a.rb_gu_r, a.inter, row0, x + (ulong)t * a.dim, a.dim, kk, ks, lane, ag, au);
-    q_gu_epilogue<NR>(ag, au, wts[tk_flat], row0, a.inter, h + (ulong)tk_flat * a.inter, red, rs, kk, ks, lane);
-    return;
-  }
   constexpr ushort BPI = 32 / QR::LPB;
   const ushort sub = lane % QR::LPB, slot = lane / QR::LPB;
   const uint nb = a.dim / QR::QK;
   ulong roff[NR];
   _Pragma("unroll") for (int r = 0; r < NR; r++) roff[r] = (ulong)min(row0 + r, a.inter - 1) * a.rb_gu_r;
-
-  if (nu == 2) {
-    const uint pk0 = utbl[u].tk[0], pk1 = utbl[u].tk[1];
-    const uint t0 = pk0 >> 4, k0 = pk0 & 15u;
-    const uint t1 = pk1 >> 4, k1 = pk1 & 15u;
-    float ag0[NR], au0[NR], ag1[NR], au1[NR];
-    _Pragma("unroll") for (int r = 0; r < NR; r++) { ag0[r] = 0.f; au0[r] = 0.f; ag1[r] = 0.f; au1[r] = 0.f; }
-    for (uint ib = kk * BPI + slot; ib < nb; ib += ks * BPI) {
-      const ulong boff = (ulong)ib * QR::BB;
-      float4 xr0[QR::X4], xr1[QR::X4];
-      QR::load_x(x + (ulong)t0 * a.dim + ib * QR::QK, sub, xr0);
-      QR::load_x(x + (ulong)t1 * a.dim + ib * QR::QK, sub, xr1);
-      _Pragma("unroll") for (int r = 0; r < NR; r++) {
-        typename QR::Block ug = QR::unpack(g + roff[r] + boff, sub);
-        ag0[r] = QR::dot_b(ug, xr0, ag0[r]);
-        ag1[r] = QR::dot_b(ug, xr1, ag1[r]);
-        typename QR::Block uu = QR::unpack(up + roff[r] + boff, sub);
-        au0[r] = QR::dot_b(uu, xr0, au0[r]);
-        au1[r] = QR::dot_b(uu, xr1, au1[r]);
-      }
-    }
-    _Pragma("unroll") for (int r = 0; r < NR; r++) {
-      ag0[r] = simd_sum(ag0[r]); au0[r] = simd_sum(au0[r]);
-      ag1[r] = simd_sum(ag1[r]); au1[r] = simd_sum(au1[r]);
-    }
-    const uint f0 = t0 * a.n_routed + k0, f1 = t1 * a.n_routed + k1;
-    q_gu_epilogue<NR>(ag0, au0, wts[f0], row0, a.inter, h + (ulong)f0 * a.inter, red, rs, kk, ks, lane);
-    if (ks > 1) threadgroup_barrier(mem_flags::mem_threadgroup);
-    q_gu_epilogue<NR>(ag1, au1, wts[f1], row0, a.inter, h + (ulong)f1 * a.inter, red, rs, kk, ks, lane);
-    return;
-  }
 
   for (uint m0 = 0; m0 < nu; m0 += 4) {
     const uint rem = min(4u, nu - m0);
@@ -615,7 +595,10 @@ Q_MOE_SB_ALL(QB_Q8_0, "q8_0")
   template [[host_name("q_moe_gu_t_r_2d_" name "_r2")]] kernel void q_moe_gu_t_r_2d<QR, 2>(                        \
       device const float*, device float*, constant QMoeArgs&, device const float*, device const QDecPtr*,          \
       threadgroup float*, uint2, ushort, ushort, ushort);                                                          \
-  template [[host_name("q_moe_gu_t_r_u_" name "_r2")]] kernel void q_moe_gu_t_r_u<QR, 2>(                          \
+  template [[host_name("q_moe_gu_t_r_u1_" name "_r2")]] kernel void q_moe_gu_t_r_u1<QR, 2>(                        \
+      device const float*, device float*, constant QMoeArgs&, device const float*, device const QDecUniqueGu*,     \
+      threadgroup float*, uint, ushort, ushort, ushort);                                                           \
+  template [[host_name("q_moe_gu_t_r_uM_" name "_r1")]] kernel void q_moe_gu_t_r_uM<QR, 1>(                        \
       device const float*, device float*, constant QMoeArgs&, device const float*, device const QDecUniqueGu*,     \
       threadgroup float*, uint, ushort, ushort, ushort);                                                           \
   template [[host_name("q_moe_down_t_r_b_" name "_r2")]] kernel void q_moe_down_t_r_b<QR, 2>(                      \

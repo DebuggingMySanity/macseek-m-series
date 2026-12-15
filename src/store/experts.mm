@@ -251,7 +251,11 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
   std::vector<int> sc(slots_.size());
   for (size_t s = 0; s < slots_.size(); s++) sc[s] = slots_[s].cls;
   slot_ready_.reset(new std::atomic<uint8_t>[slots_.size()]);
-  for (size_t s = 0; s < slots_.size(); s++) slot_ready_[s].store(0, std::memory_order_relaxed);
+  slot_gu_ready_.reset(new std::atomic<uint8_t>[slots_.size()]);
+  for (size_t s = 0; s < slots_.size(); s++) {
+    slot_ready_[s].store(0, std::memory_order_relaxed);
+    slot_gu_ready_[s].store(0, std::memory_order_relaxed);
+  }
   p_->policy->init(sc, C, NL * NE);
   // ---- I/O ----
   pool_ = std::make_unique<IoPool>(o_.io_threads, kPage);
@@ -346,6 +350,7 @@ void ExpertCache::evict_locked(int s) {
   }
   x.key = ~0u; x.state = Empty; x.prefetched = x.used = x.pinned = x.cancelled = false; x.req = nullptr; x.req_sp.reset();
   slot_ready_[s].store(0, std::memory_order_release);
+  slot_gu_ready_[s].store(0, std::memory_order_release);
 }
 
 void ExpertCache::load_locked(int s, uint32_t k, int prio) {
@@ -354,6 +359,7 @@ void ExpertCache::load_locked(int s, uint32_t k, int prio) {
   const ClassInfo& ci = classes_[x.cls];
   x.key = k; x.state = Loading; x.cancelled = false; map_[k] = s;
   slot_ready_[s].store(0, std::memory_order_release);
+  slot_gu_ready_[s].store(0, std::memory_order_release);
   if (!p_->pinset.empty() && p_->pinset[k] && p_->pin_count[x.cls] < p_->pin_quota[x.cls]) { x.pinned = true; p_->pin_count[x.cls]++; }
   if (!x.pinned) { if (o_.pf_cold && prio == 1) p_->policy->on_insert_cold(s, k); else p_->policy->on_insert(s, k); }
   inflight_++;
@@ -366,14 +372,25 @@ void ExpertCache::load_locked(int s, uint32_t k, int prio) {
     x.data_off[m] = (uint32_t)(region + off % kPage);
     uint64_t lo = rdown(off, A), hi = std::min(rup(off + em.len, A), em.file_size);
     char* dst = x.host + region + (off % kPage) - (off - lo);
+    const uint32_t tag = (m < 2) ? 0u : 1u;  // tag 0 = gate+up, tag 1 = down
     for (uint64_t a = lo; a < hi; a += chunk) {
       uint64_t len = std::min(chunk, hi - a);
-      req->chunks.push_back({em.fd, a, (uint32_t)len, dst + (a - lo), 0});
+      req->chunks.push_back({em.fd, a, (uint32_t)len, dst + (a - lo), tag});
     }
     region += ci.region[m];
   }
-  if (o_.dry_io) { inflight_--; x.state = Ready; slot_ready_[s].store(1, std::memory_order_release); return; }
+  if (o_.dry_io) {
+    inflight_--; x.state = Ready;
+    slot_gu_ready_[s].store(1, std::memory_order_release);
+    slot_ready_[s].store(1, std::memory_order_release);
+    return;
+  }
   req->priority = prio;
+  req->on_gu_done = [this, s]() {
+    slot_gu_ready_[s].store(1, std::memory_order_release);
+    std::lock_guard<std::mutex> g(mu_);
+    cv_.notify_all();
+  };
   req->on_done = [this, s](IoRequest& r) { on_loaded(s, r.bytes.load()); };
   x.req = req.get();
   x.req_sp = req;
@@ -407,12 +424,14 @@ void ExpertCache::on_loaded(int s, uint64_t bytes) {
     stats_[layer].prefetch_wasted++;
     x.key = ~0u; x.state = Empty; x.prefetched = x.used = x.pinned = x.cancelled = false;
     slot_ready_[s].store(0, std::memory_order_release);
+    slot_gu_ready_[s].store(0, std::memory_order_release);
     free_[x.cls].push_back(s);
     inflight_--;
     cv_.notify_all();
     return;
   }
   x.state = Ready;
+  slot_gu_ready_[s].store(1, std::memory_order_release);
   slot_ready_[s].store(1, std::memory_order_release);
   for (uint64_t t : x.waiters) p_->pending[t - p_->base]--;
   x.waiters.clear();
@@ -435,7 +454,7 @@ ExpertView ExpertCache::view_locked(int s) const {
   return v;
 }
 
-ExpertLease ExpertCache::ensure(int layer, const int* ids, int n) {
+ExpertLease ExpertCache::ensure(int layer, const int* ids, int n, int n_firm) {
   ExpertLease lease;
   lease.cache_ = this; lease.layer = layer;
   lease.views.reserve(n); lease.slots_.reserve(n);
@@ -444,8 +463,9 @@ ExpertLease ExpertCache::ensure(int layer, const int* ids, int n) {
   const int cls = layer_class_[layer];
   std::vector<int> waiting;
   for (int i = 0; i < n; i++) {
+    const bool firm = (n_firm < 0) || (i < n_firm);
     uint32_t k = key(layer, ids[i]);
-    access_[k] += 1;
+    if (firm) access_[k] += 1;
     int s = map_[k];
     if (s >= 0) {
       Slot& x = slots_[s];
@@ -458,17 +478,26 @@ ExpertLease ExpertCache::ensure(int layer, const int* ids, int n) {
           if (!pending_submit) pool_->promote(x.req);
         }
       }
-      if (x.prefetched && !x.used) st.prefetch_used++;
+      if (firm && x.prefetched && !x.used) st.prefetch_used++;
     } else {
       s = take_slot_locked(cls, true, lk);
       // the lock may have been dropped while blocking: re-check the key
       if (map_[k] >= 0) { free_[cls].push_back(s); s = map_[k]; st.hits++; }
-      else { st.misses++; load_locked(s, k, 0); }
+      else {
+        st.misses++;
+        load_locked(s, k, 0);
+        if (!firm && !slots_[s].pinned) {
+          slots_[s].prefetched = true; slots_[s].used = false;
+          p_->policy->on_insert_cold(s, k);
+        }
+      }
     }
     Slot& x = slots_[s];
-    x.used = true;
+    if (firm) {
+      x.used = true;
+      if (!x.pinned) p_->policy->on_access(s, k);
+    }
     x.ref++;
-    if (!x.pinned) p_->policy->on_access(s, k);
     if (x.state != Ready && std::find(waiting.begin(), waiting.end(), s) == waiting.end()) waiting.push_back(s);
     lease.slots_.push_back(s);
     lease.views.push_back(view_locked(s));
@@ -481,6 +510,23 @@ ExpertLease ExpertCache::ensure(int layer, const int* ids, int n) {
   lk.unlock();
   flush_submits();
   return lease;
+}
+
+void ExpertCache::commit_access(int layer, const int* ids, int n) {
+  if (n <= 0) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  LayerStats& st = stats_[layer];
+  for (int i = 0; i < n; i++) {
+    uint32_t k = key(layer, ids[i]);
+    access_[k] += 1;
+    int s = map_[k];
+    if (s >= 0) {
+      Slot& x = slots_[s];
+      if (x.prefetched && !x.used) st.prefetch_used++;
+      x.used = true;
+      if (!x.pinned) p_->policy->on_access(s, k);
+    }
+  }
 }
 
 int ExpertCache::prefetch(int layer, const int* ids, int n, int max_issue) {
@@ -677,6 +723,20 @@ bool ExpertLease::ready() const {
   std::lock_guard<std::mutex> g(cache_->mu_);
   for (int s : slots_) if (cache_->slots_[s].state != ExpertCache::Ready) return false;
   return true;
+}
+
+void ExpertLease::wait_gu() {
+  if (!cache_) return;
+  auto all_gu = [&] {
+    for (int s : slots_) if (!cache_->slot_gu_ready_[s].load(std::memory_order_acquire)) return false;
+    return true;
+  };
+  if (all_gu()) return;
+  std::unique_lock<std::mutex> lk(cache_->mu_);
+  if (all_gu()) return;
+  Timer t;
+  cache_->cv_.wait(lk, all_gu);
+  cache_->stats_[layer].stall_ms += t.ms();
 }
 
 void ExpertLease::wait() {

@@ -178,13 +178,17 @@ void encode_matvec_exact_n(Enc& e, QType t, const Buffer& W, int rows, int cols,
   const char* kn = kname(t);
   if (!kn || n < 1 || n > 8 || cols % gpu_qk(t) != 0 || groups < 1 || rows % groups != 0)
     die("matvec_exact_n", t, rows, cols);
-  // Match encode_matvec's exact ks so every row's K-split reduction order is bit-identical to n=1.
+  // Match encode_matvec's exact ks so every row's K-split reduction order is bit-identical to n=1,
+  // using virtual-ks (all splits inside one simdgroup, zero barriers, tiny per-sg TG tot[], full nsg occupancy).
   MvCfg a = matvec_cfg(t, rows, cols);
+  static const long env_nr = env_int("MACSEEK_MVB_NR", 0), env_nsg = env_int("MACSEEK_MVB_NSG", 0);
   const int nt = n <= 2 ? 2 : n <= 4 ? 4 : n <= 6 ? 6 : 8;
-  int nr = nt <= 6 ? std::min(a.nr, 2) : 1;
-  if (groups > 1) while ((rows / groups) % nr) nr /= 2;
-  int rsg = a.rsg;
-  while (rsg > 1 && sizeof(float) * nt * nr * rsg * a.ks > 16384) rsg /= 2;
+  const int def_nr = (nt <= 4 && t != QType::Q5_K && rows > 1024) ? 2 : 1;
+  int nr = env_nr ? std::min<int>((int)env_nr, nt <= 6 ? 2 : 1) : def_nr;
+  if (groups > 1) while (nr > 1 && (rows / groups) % nr != 0) nr /= 2;
+  int nsg = env_nsg ? (int)env_nsg : 8;
+  while (nsg > 1 && (long)rows / (nr * nsg) < 160) nsg /= 2;
+  if (groups > 1) while (nsg > 1 && (rows / groups) % (nr * nsg) != 0) nsg /= 2;
   QMvArgs args{(uint32_t)rows, (uint32_t)cols, (uint32_t)row_bytes(t, cols), (uint32_t)(rows / groups), (uint32_t)cols,
                accumulate ? 1u : 0u, (uint32_t)a.ks, (uint32_t)n, (uint32_t)(cols * groups), (uint32_t)rows};
   static void* pso_mvb[40][3][4] = {};
@@ -198,9 +202,10 @@ void encode_matvec_exact_n(Enc& e, QType t, const Buffer& W, int rows, int cols,
   e.set_pipeline(pso);
   e.set_buffer(0, W); e.set_buffer(1, X); e.set_buffer(2, Y);
   e.set_value(3, args);
-  const int rows_per_tg = nr * rsg;
-  e.set_threadgroup_memory(0, sizeof(float) * nt * rows_per_tg * a.ks);
-  e.dispatch_groups((rows + rows_per_tg - 1) / rows_per_tg, 1, 1, 32 * rsg * a.ks);
+  const int rows_per_tg = nr * nsg;
+  const int ck = (32 / gpu_lpb(t)) * gpu_qk(t);
+  e.set_threadgroup_memory(0, sizeof(float) * n * ck);
+  e.dispatch_groups((rows + rows_per_tg - 1) / rows_per_tg, 1, 1, 32 * nsg);
 }
 
 // ---------------------------------------------------------------- prefill matmul
@@ -535,7 +540,8 @@ void encode_moe_verify_shared(Enc& e, const MoeDecodeArgs& a, int n, bool do_gu,
   }
 }
 
-void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq_table, const Buffer& ptr_table, int n) {
+void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq_table, const Buffer& ptr_table, int n,
+                              int part) {
   if (a.n_routed <= 0 || n < 1 || n > 8) return;
   const char* r_gu = moe_routed_name(a.t_gate_up);
   const char* r_d = moe_routed_name(a.t_down);
@@ -547,28 +553,46 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
                 0u, 0u, 1, 0, 0u, (uint32_t)n};
   static void* pso_gur[40] = {};
-  static void* pso_guru[40] = {};
+  static void* pso_guru1[40] = {};
+  static void* pso_guruM[40] = {};
   static void* pso_dr[40][5] = {};
-  static const bool gu_dedup = env_int("MACSEEK_MOE_GU_DEDUP", 0) != 0;
-  // 1) Routed gate+up+SwiGLU: unique-expert dedup (1x weight unpack across shared experts) or 2D grid fallback.
-  {
-    const int nr = 2, ks = (int)env_gu_ks, rsg = 4;
-    const int rows_per_tg = nr * rsg;
+  static const long gu_dedup_env = env_int("MACSEEK_MOE_GU_DEDUP", -1);
+  // 1) Routed gate+up+SwiGLU: auto uses 2-dispatch u1+uM dedup on IQ2_XXS (-45..100 us/layer) and 2D on IQ1_S (faster L2+NR=2).
+  if (part == 0 || part == 1) {
+    const int ks = (int)env_gu_ks;
     args.ksplit = ks;
-    args.tiles = (kExpertInter + rows_per_tg - 1) / rows_per_tg;
     const int ti = (int)a.t_gate_up;
+    const bool gu_dedup = gu_dedup_env >= 0 ? (gu_dedup_env != 0) : (a.t_gate_up == QType::IQ2_XXS && n >= 2);
     if (gu_dedup) {
-      void* p = (ti >= 0 && ti < 40) ? pso_guru[ti] : nullptr;
-      if (!p) {
-        p = Device::get().pipeline(std::string("q_moe_gu_t_r_u_") + r_gu + "_r2");
-        if (ti >= 0 && ti < 40) pso_guru[ti] = p;
+      // Dispatch A: nu==1 fast path (NR=2, rsg=4 -> 8 rows/TG)
+      const int nr1 = 2, rsg1 = 4, rpt1 = nr1 * rsg1;
+      args.tiles = (kExpertInter + rpt1 - 1) / rpt1;
+      void* p1 = (ti >= 0 && ti < 40) ? pso_guru1[ti] : nullptr;
+      if (!p1) {
+        p1 = Device::get().pipeline(std::string("q_moe_gu_t_r_u1_") + r_gu + "_r2");
+        if (ti >= 0 && ti < 40) pso_guru1[ti] = p1;
       }
-      e.set_pipeline(p);
+      e.set_pipeline(p1);
       e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
       e.set_buffer(3, a.weights); e.set_buffer(4, uniq_table);
-      e.set_threadgroup_memory(0, sizeof(float) * rows_per_tg * 2 * ks);
-      e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsg * ks);
+      e.set_threadgroup_memory(0, sizeof(float) * rpt1 * 2 * ks);
+      e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsg1 * ks);
+      // Dispatch B (concurrent, disjoint h rows): nu>=2 dedup path (NR=1, rsg=8 -> 8 rows/TG)
+      const int nrM = 1, rsgM = 8, rptM = nrM * rsgM;
+      args.tiles = (kExpertInter + rptM - 1) / rptM;
+      void* pM = (ti >= 0 && ti < 40) ? pso_guruM[ti] : nullptr;
+      if (!pM) {
+        pM = Device::get().pipeline(std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
+        if (ti >= 0 && ti < 40) pso_guruM[ti] = pM;
+      }
+      e.set_pipeline(pM);
+      e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
+      e.set_buffer(3, a.weights); e.set_buffer(4, uniq_table);
+      e.set_threadgroup_memory(0, sizeof(float) * rptM * 2 * ks);
+      e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsgM * ks);
     } else {
+      const int nr = 2, rsg = 4, rows_per_tg = nr * rsg;
+      args.tiles = (kExpertInter + rows_per_tg - 1) / rows_per_tg;
       void* p = (ti >= 0 && ti < 40) ? pso_gur[ti] : nullptr;
       if (!p) {
         p = Device::get().pipeline(std::string("q_moe_gu_t_r_2d_") + r_gu + "_r2");
@@ -581,9 +605,9 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
       e.dispatch_groups(n, args.tiles * a.n_routed, 1, 32 * rsg * ks);
     }
   }
-  e.barrier();
+  if (part == 0) e.barrier();
   // 2) Batched 2D-grid routed down: grid = (tiles, n, 1), exact same u-interleaved loop as n=1.
-  {
+  if (part == 0 || part == 2) {
     const int nr = a.d_nr > 0 ? a.d_nr : (int)env_d_nr;
     const int nr_use = (nr == 2 || nr == 4) ? nr : 4;
     const int ks = (int)env_d_ks, rsg = a.d_rsg > 0 ? a.d_rsg : (int)env_d_rsg;

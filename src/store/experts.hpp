@@ -122,6 +122,7 @@ class ExpertLease {
   int layer = -1;
   uint64_t ticket = 0;            // 0 = everything was already resident; else GPU waits io_event >= ticket
   bool ready() const;             // all slots loaded
+  void wait_gu();                 // CPU: block until all slots' gate+up matrices (tag==0) are loaded
   void wait();                    // CPU: block until all slots loaded (adds to the layer's stall_ms)
   void release();                 // drop the slot references now (GPU must be done with them)
   void release_after(void* cmdbuf);   // drop when this id<MTLCommandBuffer> completes (addCompletedHandler)
@@ -172,8 +173,11 @@ class ExpertCache {
 
   // Demand: make experts resident (misses read at high priority, in parallel). Returns immediately; use
   // lease.wait() (CPU) or lease.ticket / encode_wait (GPU). Blocks only if every slot of a class is in use.
-  ExpertLease ensure(int layer, const int* ids, int n);
+  // n_firm >= 0: only ids[0..n_firm-1] update LFU/access stats; ids[n_firm..n-1] are speculative drafts (cold on miss
+  // until confirmed by commit_access) so rejected drafts do not pollute LFU.
+  ExpertLease ensure(int layer, const int* ids, int n, int n_firm = -1);
   ExpertLease ensure(int layer, const std::vector<int>& ids) { return ensure(layer, ids.data(), (int)ids.size()); }
+  void commit_access(int layer, const int* ids, int n);
   // Prefetch: low-priority loads for absent experts (skipped if no evictable slot). Returns number issued.
   // If max_issue > 0, stops after issuing at most max_issue new SSD reads (already-resident experts don't count).
   int prefetch(int layer, const int* ids, int n, int max_issue = 0);
@@ -250,6 +254,7 @@ class ExpertCache {
   std::vector<int> layer_class_;
   std::vector<Slot> slots_;
   std::unique_ptr<std::atomic<uint8_t>[]> slot_ready_;  // lock-free shadow of slots_[s].state == Ready
+  std::unique_ptr<std::atomic<uint8_t>[]> slot_gu_ready_; // lock-free flag: gate+up (m=0,1) chunks loaded
   std::vector<int> map_;                  // key -> slot (-1)
   std::vector<std::vector<int>> free_;    // per class free (Empty) slots
   std::vector<std::vector<int>> inflight_pf_;  // per layer slots currently loading as prefetches

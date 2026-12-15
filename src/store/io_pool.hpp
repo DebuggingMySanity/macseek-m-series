@@ -27,12 +27,15 @@ struct IoRequest {
   std::vector<IoChunk> chunks;
   // optional, runs on the worker right after chunk i was read (data = dst or scratch, got = bytes read)
   std::function<void(IoRequest&, size_t i, const char* data, long long got)> on_chunk;
+  // optional, runs once on the worker that completed the last tag==0 chunk (e.g., gate+up matrices ready)
+  std::function<void()> on_gu_done;
   // runs once on the worker that completed the last chunk
   std::function<void(IoRequest&)> on_done;
   int priority = 0;
   void* user = nullptr;
   // ---- set by the pool ----
   std::atomic<size_t> remaining{0};
+  std::atomic<size_t> gu_remaining{0};
   std::atomic<uint64_t> bytes{0};
   std::atomic<int> errors{0};
   std::atomic<bool> cancelled{false};

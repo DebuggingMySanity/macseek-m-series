@@ -258,7 +258,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   P.mixA = AS(n * 24 * 4, "mixA"); P.mixF = A(n * 24 * 4, "mixF");
   P.mix_ident = A(24 * 4, "mix_ident"); arch::fill_identity_mix((float*)P.mix_ident.cpu());
   P.pred_adapt.reset();
-  P.l0_tab.assign(4096, {});
+  P.l0_tab.assign((size_t)cfg_.vocab, {});
   P.qa = AS(n * 1280 * 4, "qa"); P.qrn = AS(n * 1280 * 4, "qrn");
   P.kv = AS(n * 512 * 4, "kv"); P.ckv = AS(n * 512 * 4, "ckv"); P.cgate = AS(n * 512 * 4, "cgate");
   P.iq = AS(n * 4096 * 4, "iq"); P.iw = AS(n * 32 * 4, "iw");
@@ -574,6 +574,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   static const int pf_pred_k = (int)env_int("MACSEEK_PF_PRED_K", 8);
   static const bool pred_on = env_int("MACSEEK_PRED", 1) != 0;   // decode next-layer expert prefetch (win: +9%)
   static const int pred_k = (int)env_int("MACSEEK_PRED_K", 8);      // experts prefetched per predicted layer
+  static const int pred_k2 = (int)env_int("MACSEEK_PRED_K2", 0);    // optional smaller K for d >= 2 lookahead
   static const int pred_depth = std::min(4, (int)env_int("MACSEEK_PRED_DEPTH", 1));
   static const float pred_adapt_thresh = (float)env_f("MACSEEK_PRED_ADAPT_THRESH", 0.0);
   static const int pred_k_min = (int)env_int("MACSEEK_PRED_K_MIN", 0);
@@ -600,7 +601,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         float sp = v > 20.f ? v : std::log1p(std::exp(v));
         sc[x] = {std::sqrt(sp) + bias[x], x};
       }
-      const int k_base = (d == 1 && pred_adapt_thresh > 0.f) ? pred_k_max : pred_k;
+      const int k_base = (d > 1 && pred_k2 > 0) ? pred_k2 : ((d == 1 && pred_adapt_thresh > 0.f) ? pred_k_max : pred_k);
       const int k_sort = std::min(384, std::max({k_base, (d == 1 && pred_track) ? pred_k_max : 0, pred_margin >= 0.f ? 7 : 0}));
       std::partial_sort(sc, sc + k_sort, sc + 384, [](auto& a, auto& b) { return a.first > b.first; });
       if (d == 1 && pred_track) {
@@ -885,8 +886,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     prof_.encode_ms += tenc.ms();
     e->commit();
     // Layer-0 token-ID prefetcher: overlap layer 0 expert reads with embed + layer 0 attention (~0.75 ms).
-    if (l0_pred_on && !tforce && !P.mem_pressure) {
-      const auto& ent = P.l0_tab[(uint32_t)toks[0] & 4095u];
+    if (l0_pred_on && !tforce && !P.mem_pressure && (uint32_t)toks[0] < P.l0_tab.size()) {
+      const auto& ent = P.l0_tab[(uint32_t)toks[0]];
       if (ent.tok == toks[0]) {
         int l0_ids[6];
         for (int k = 0; k < 6; k++) l0_ids[k] = ent.ids[k];
@@ -920,8 +921,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         // all hits: release the GPU first, then cancel stale prefetches + predict/prefetch next layer
         go.signaledValue = b0 + 1 + l;
         if (pf_cancel) cache_->cancel_unused_prefetches(l);
-        if (l == 0 && l0_pred_on && !tforce) {
-          auto& ent = P.l0_tab[(uint32_t)toks[0] & 4095u];
+        if (l == 0 && l0_pred_on && !tforce && (uint32_t)toks[0] < P.l0_tab.size()) {
+          auto& ent = P.l0_tab[(uint32_t)toks[0]];
           ent.tok = toks[0];
           for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)rids_cur[k];
         }
@@ -930,8 +931,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         if (pf) prefetch_predicted(l);
       } else {
         if (pf_cancel) cache_->cancel_unused_prefetches(l);
-        if (l == 0 && l0_pred_on && !tforce) {
-          auto& ent = P.l0_tab[(uint32_t)toks[0] & 4095u];
+        if (l == 0 && l0_pred_on && !tforce && (uint32_t)toks[0] < P.l0_tab.size()) {
+          auto& ent = P.l0_tab[(uint32_t)toks[0]];
           ent.tok = toks[0];
           for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)rids_cur[k];
         }
@@ -1246,6 +1247,16 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   pos_ += n;
   const LayerStats st1 = cache_->total_stats();
   if (dec) {
+    // 0-cost top1 - second-chunk-max logit margin from arch_argmax's 64-chunk sample_part buffer (~0.15 us).
+    if (!topk_out) {
+      const float* sp = (const float*)P.asc.sample_part.cpu();
+      float m1 = -1e30f, m2 = -1e30f;
+      for (int g = 0; g < 64; g++) {
+        float v = sp[2 * g];
+        if (v > m1) { m2 = m1; m1 = v; } else if (v > m2) { m2 = v; }
+      }
+      last_margin_ = (m1 > -1e29f && m2 > -1e29f) ? (m1 - m2) : 0.f;
+    }
     if ((++P.dec_steps & 63) == 0) {
       MemStatus cur = mem_status();
       // Detect real swap or VM compressor growth (not unfaulted Metal scratch in phys_footprint).
@@ -1277,9 +1288,88 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
 }
 
 // ---------------------------------------------------------------- bit-exact speculative verify ----
-int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks) {
+static inline float argmax_chunk_margin(const float* sample_part, int row) {
+  const float* sp = sample_part + (size_t)row * 128;
+  float m1 = -1e30f, m2 = -1e30f;
+  for (int g = 0; g < 64; g++) {
+    float v = sp[2 * g];
+    if (v > m1) { m2 = m1; m1 = v; } else if (v > m2) { m2 = v; }
+  }
+  return (m1 > -1e29f && m2 > -1e29f) ? (m1 - m2) : 0.f;
+}
+
+void Model::warmup_verify(int max_k) {
+  auto& P = *p_;
+  auto& V = P.vbuf;
+  auto& d = Device::get();
+  if (!V.init) {
+    auto AV = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, true); };
+    constexpr int M = 8;
+    V.h = AV(M * 20480ull * 4, "v.h");
+    V.h2 = AV(M * 20480ull * 4, "v.h2");
+    V.x = AV(M * 5120ull * 4, "v.x");
+    V.sub = AV(M * 5120ull * 4, "v.sub");
+    V.mixA = AV(M * 24ull * 4, "v.mixA");
+    V.mixF = AV(M * 24ull * 4, "v.mixF");
+    V.qa = AV(M * 1280ull * 4, "v.qa");
+    V.qrn = AV(M * 1280ull * 4, "v.qrn");
+    V.q = AV(M * 32768ull * 4, "v.q");
+    V.kv = AV(M * 512ull * 4, "v.kv");
+    for (int i = 0; i < 4; i++) {
+      V.ckv[i] = AV(M * 512ull * 4, "v.ckv");
+      V.cgate[i] = AV(M * 512ull * 4, "v.cgate");
+      V.cst_bak[i].resize(P.ast.cst[i].size);
+    }
+    V.iq = AV(M * 4096ull * 4, "v.iq");
+    V.iw = AV(M * 32ull * 4, "v.iw");
+    V.aout = AV(M * 32768ull * 4, "v.aout");
+    V.oa = AV(M * 8192ull * 4, "v.oa");
+    V.rids = AV(M * 6ull * 4, "v.rids");
+    V.rw = AV(M * 6ull * 4, "v.rw");
+    V.plog = AV(M * 384ull * 4, "v.plog");
+    V.ekv[0] = AV(M * 25600ull * 4, "v.ekv0");
+    V.ekv[1] = AV(M * 25600ull * 4, "v.ekv1");
+    V.edeq = AV(M * 24ull * 256 * 4, "v.edeq");
+    V.kv_stage = AV((size_t)cfg_.n_layers * M * 512ull * 2, "v.kv_stage");
+    V.moe_scratch = AV(q::moe_verify_scratch_bytes(M), "v.moe_scr");
+    V.ptr_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.ptr_tbl");
+    V.uniq_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.uniq_tbl");
+    V.logits = AV((size_t)M * cfg_.vocab * 4, "v.logits");
+    V.arg = AV(M * 4ull, "v.arg");
+    V.arg_val = AV(M * 4ull, "v.arg_val");
+    V.init = true;
+  }
+  // Pre-compile Metal pipelines for verify_step up to max_k (0 GPU work, 0 state mutation).
+  const int lim = std::min(std::max(max_k, 2), 8);
+  for (int nt : {2, 4, 6, 8}) {
+    if (nt - 2 >= lim) continue;
+    for (const char* qt : {"q6_k", "q5_k", "q8_0", "bf16", "f16", "f32"}) {
+      d.pipeline(std::string("q_mv_b_") + qt + "_r1_n" + std::to_string(nt));
+      if (nt <= 6) d.pipeline(std::string("q_mv_b_") + qt + "_r2_n" + std::to_string(nt));
+    }
+    for (const char* qt : {"q6_k", "q8_0"}) {
+      d.pipeline(std::string("q_moe_gu_s_b_") + qt + "_r1_n" + std::to_string(nt));
+      d.pipeline(std::string("q_moe_down_s_b_") + qt + "_r1_n" + std::to_string(nt));
+      if (nt <= 6) {
+        d.pipeline(std::string("q_moe_gu_s_b_") + qt + "_r2_n" + std::to_string(nt));
+        d.pipeline(std::string("q_moe_down_s_b_") + qt + "_r2_n" + std::to_string(nt));
+      }
+    }
+  }
+  for (const char* rq : {"iq1_s", "iq2_xxs"}) {
+    d.pipeline(std::string("q_moe_gu_t_r_2d_") + rq + "_r2");
+    d.pipeline(std::string("q_moe_gu_t_r_u1_") + rq + "_r2");
+    d.pipeline(std::string("q_moe_gu_t_r_uM_") + rq + "_r1");
+    d.pipeline(std::string("q_moe_down_t_r_b_") + rq + "_r4");
+  }
+  d.pipeline("arch_router_fused_f32_n");
+  d.pipeline("arch_router_fused_bf16_n");
+}
+
+int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out_margins) {
   if (n <= 1) {
     out_toks[0] = decode(toks[0]);
+    if (out_margins) out_margins[0] = last_margin_;
     return 1;
   }
   if (n > 8) n = 8;
@@ -1360,9 +1450,11 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks) {
   id<MTLDevice> dev = (__bridge id<MTLDevice>)Device::get().device();
   static id<MTLSharedEvent> vrdy = [dev newSharedEvent];
   static id<MTLSharedEvent> vgo = [dev newSharedEvent];
+  static id<MTLSharedEvent> vgo_dn = [dev newSharedEvent];
   static id<MTLSharedEvent> veng = [dev newSharedEvent];
   static id<MTLFence> vf_att = [dev newFence];
   static id<MTLFence> vf_gap = [dev newFence];
+  static id<MTLFence> vf_gu = [dev newFence];
   static id<MTLFence> vf_eng = [dev newFence];
   static uint64_t vtb = 0, veb = 0;
   const uint64_t b0 = vtb, ev_eng = ++veb;
@@ -1375,6 +1467,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks) {
   static const float pred_bias_alpha = (float)env_f("MACSEEK_PRED_BIAS_ALPHA", 0.15);
   static const bool pf_cancel = env_int("MACSEEK_PF_CANCEL", 1) != 0;
   static const bool l0_pred_on = env_int("MACSEEK_L0_PRED", 1) != 0;
+  static const bool two_phase = env_int("MACSEEK_VERIFY_TWOPHASE", 1) != 0;
   static const bool vprof = env_int("MACSEEK_VERIFY_PROF", 0) != 0;
 
   if (vprof) {
@@ -1704,7 +1797,16 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks) {
     if (!arena.empty()) e.use_resources(arena);
     const Buffer uniq_l = V.uniq_tbl.sub((size_t)l * 4096, (size_t)n * 6 * sizeof(q::UniqueGuDesc));
     const Buffer ptr_l = V.ptr_tbl.sub((size_t)l * 4096, (size_t)n * 6 * 3 * 8);
-    q::encode_moe_verify_routed(e, m, uniq_l, ptr_l, n);
+    if (two_phase) {
+      q::encode_moe_verify_routed(e, m, uniq_l, ptr_l, n, 1);  // gate+up+SwiGLU while SSD finishes down!
+      [ce() updateFence:vf_gu];
+      e.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:vgo_dn value:val]; });
+      [ce() waitForFence:vf_gu];
+      if (!arena.empty()) e.use_resources(arena);
+      q::encode_moe_verify_routed(e, m, uniq_l, ptr_l, n, 2);  // routed down
+    } else {
+      q::encode_moe_verify_routed(e, m, uniq_l, ptr_l, n, 0);
+    }
     e.barrier();
   }
 
@@ -1724,7 +1826,8 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks) {
     int l0_ids[48], l0_cnt = 0;
     uint8_t seen[384] = {};
     for (int t = 0; t < n; t++) {
-      const auto& ent = P.l0_tab[(uint32_t)toks[t] & 4095u];
+      if ((uint32_t)toks[t] >= P.l0_tab.size()) continue;
+      const auto& ent = P.l0_tab[(uint32_t)toks[t]];
       if (ent.tok == toks[t]) {
         for (int k = 0; k < 6; k++) {
           int id = ent.ids[k];
@@ -1745,15 +1848,20 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks) {
   double wait_ms = 0, exp_ms = 0;
   std::vector<ExpertLease> leases;
   leases.reserve(cfg_.n_layers);
+  int layer_rids[40][48];  // saved per layer so we commit LFU only for accepted tokens 1..keep-1
   auto prefetch_next_n = [&](int l) {
     if (!pred_on || l + 1 >= cfg_.n_layers || P.mem_pressure) return;
     const float* bias = (const float*)P.L[l + 1].bias.b.cpu();
     const float* bema = pred_bias_alpha > 0.f ? P.pred_adapt.bias_ema[l + 1] : nullptr;
+    if (pred_bias_alpha > 0.f) {
+      memcpy(P.pred_adapt.last_plog[l + 1], V.plog.cpu(), 384 * sizeof(float));
+      P.pred_adapt.has_plog[l + 1] = true;
+    }
     uint8_t votes[384] = {};
     float best_sc[384];
     int cand_ids[64], cand_cnt = 0;
-    const int k_per = std::min(pred_k, 6);
     for (int t = 0; t < n; t++) {
+      const int k_per = (t == 0) ? std::min(pred_k, 8) : std::min(pred_k, 6);
       const float* lg = (const float*)V.plog.cpu() + (size_t)t * 384;
       std::pair<float, int> sc[384];
       for (int x = 0; x < 384; x++) {
@@ -1784,17 +1892,20 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks) {
     wait_ms += tw.ms();
     Timer tx;
     const int* rids = (const int*)V.rids.cpu();
+    memcpy(layer_rids[l], rids, (size_t)n * 6 * sizeof(int));
     int uniq_ids[48];
     int n_uniq = 0;
     int tk_to_u[48];
+    int n_firm = 0;
     for (int i = 0; i < n * 6; i++) {
       int id = rids[i];
       int u = -1;
       for (int j = 0; j < n_uniq; j++) if (uniq_ids[j] == id) { u = j; break; }
       if (u < 0) { u = n_uniq; uniq_ids[n_uniq++] = id; }
       tk_to_u[i] = u;
+      if (i == 5) n_firm = n_uniq;  // token 0 is always accepted; tokens 1..n-1 are speculative until verified!
     }
-    ExpertLease lease = cache_->ensure(l, uniq_ids, n_uniq);
+    ExpertLease lease = cache_->ensure(l, uniq_ids, n_uniq, n_firm);
     uint64_t* ptbl = (uint64_t*)((char*)V.ptr_tbl.cpu() + (size_t)l * 4096);
     q::UniqueGuDesc* utbl = (q::UniqueGuDesc*)((char*)V.uniq_tbl.cpu() + (size_t)l * 4096);
     for (int u = 0; u < n_uniq; u++) {
@@ -1814,27 +1925,31 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks) {
         utbl[u].tk[utbl[u].n_uses++] = (uint32_t)((t << 4) | k);
       }
     }
+    auto post_layer = [&]() {
+      if (pf_cancel) cache_->cancel_unused_prefetches(l);
+      if (l == 0 && l0_pred_on) {
+        for (int t = 0; t < n; t++) {
+          if ((uint32_t)toks[t] >= P.l0_tab.size()) continue;
+          auto& ent = P.l0_tab[(uint32_t)toks[t]];
+          ent.tok = toks[t];
+          for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)rids[t * 6 + k];
+        }
+      }
+      if (pred_bias_alpha > 0.f) P.pred_adapt.update_bias(l, (const float*)P.asc.router_logits.cpu(), pred_bias_alpha);
+      prefetch_next_n(l);
+    };
     if (!lease.ticket) {
       vgo.signaledValue = b0 + 1 + (uint64_t)l;
-      if (pf_cancel) cache_->cancel_unused_prefetches(l);
-      if (l == 0 && l0_pred_on) {
-        for (int t = 0; t < n; t++) {
-          auto& ent = P.l0_tab[(uint32_t)toks[t] & 4095u];
-          ent.tok = toks[t];
-          for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)rids[t * 6 + k];
-        }
-      }
-      prefetch_next_n(l);
+      if (two_phase) vgo_dn.signaledValue = b0 + 1 + (uint64_t)l;
+      post_layer();
+    } else if (two_phase) {
+      post_layer();
+      lease.wait_gu();
+      vgo.signaledValue = b0 + 1 + (uint64_t)l;     // release routed gate+up while SSD reads down!
+      lease.wait();
+      vgo_dn.signaledValue = b0 + 1 + (uint64_t)l;  // release routed down
     } else {
-      if (pf_cancel) cache_->cancel_unused_prefetches(l);
-      if (l == 0 && l0_pred_on) {
-        for (int t = 0; t < n; t++) {
-          auto& ent = P.l0_tab[(uint32_t)toks[t] & 4095u];
-          ent.tok = toks[t];
-          for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)rids[t * 6 + k];
-        }
-      }
-      prefetch_next_n(l);
+      post_layer();
       lease.wait();
       vgo.signaledValue = b0 + 1 + (uint64_t)l;
     }
@@ -1849,10 +1964,30 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks) {
 
   const uint32_t* argp = (const uint32_t*)V.arg.cpu();
   for (int t = 0; t < n; t++) out_toks[t] = (int32_t)argp[t];
+  if (out_margins) {
+    const float* sp = (const float*)P.asc.sample_part.cpu();
+    for (int t = 0; t < n; t++) out_margins[t] = argmax_chunk_margin(sp, t);
+  }
 
   // 5) Exact greedy verification + < 3 us CPU commit/rollback
   int keep = 1;
   while (keep < n && out_toks[keep - 1] == toks[keep]) keep++;
+  // Commit LFU access counts ONLY for accepted draft tokens (1..keep-1); rejected drafts stay cold for instant FIFO eviction!
+  if (keep > 1) {
+    for (int l = 0; l < cfg_.n_layers; l++) {
+      int acc_ids[42], acc_cnt = 0;
+      for (int t = 1; t < keep; t++) {
+        for (int k = 0; k < 6; k++) {
+          int id = layer_rids[l][t * 6 + k];
+          bool dup = false;
+          for (int j = 0; j < 6; j++) if (layer_rids[l][j] == id) { dup = true; break; }
+          if (!dup) for (int j = 0; j < acc_cnt; j++) if (acc_ids[j] == id) { dup = true; break; }
+          if (!dup) acc_ids[acc_cnt++] = id;
+        }
+      }
+      if (acc_cnt > 0) cache_->commit_access(l, acc_ids, acc_cnt);
+    }
+  }
 
   for (int l = 0; l < cfg_.n_layers; l++) {
     const char* src = (const char*)V.kv_stage.cpu() + (size_t)l * 8 * 512 * 2;

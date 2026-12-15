@@ -104,7 +104,9 @@ size_t moe_verify_scratch_bytes(int max_n);   // float[(max_n * 6 + max_n) * kEx
 void encode_moe_verify_shared(Enc& e, const MoeDecodeArgs& a, int n, bool do_gu, bool do_down);
 // Routed experts for n tokens: deduplicated gate/up via uniq_table[6*n] (entries with n_uses==0 skipped) +
 // 2D-grid down via ptr_table[n*6] ({g,u,d} per (t,k)). Bit-identical to n calls of Routed.
-void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq_table, const Buffer& ptr_table, int n);
+// part: 0 = gate+up + barrier + down (default), 1 = gate+up only, 2 = down only (for two-phase I/O overlap).
+void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq_table, const Buffer& ptr_table, int n,
+                              int part = 0);
 
 // Prefill MoE (grouped GEMM over experts, tensor API). Routing is given in expert-sorted order: routed expert j
 // (0..n_exp-1, any subset of the layer's experts) owns entries [offs[j], offs[j+1]) of tok[] (token row in X) and
