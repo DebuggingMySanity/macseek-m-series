@@ -669,6 +669,43 @@ int ExpertCache::pin_resident_per_layer(int keep_per_layer, int min_per_class) {
   return total;
 }
 
+int ExpertCache::pin_layer_resident(int layer, int keep_per_layer, int min_per_class) {
+  std::lock_guard<std::mutex> g(mu_);
+  if (layer < 0 || layer >= L_.n_layers) return 0;
+  const int c = layer_class_[layer];
+  const int nl = std::max(1, (int)classes_[c].layers.size());
+  const int want_keep = std::max(min_per_class, keep_per_layer * nl);
+  const int keep = std::min(classes_[c].n_slots / 2, want_keep);
+  const int cap_l = std::max(0, (classes_[c].n_slots - keep) / nl);
+  if (cap_l <= 0) return 0;
+  int unpinned = 0, already_l = 0;
+  std::vector<std::pair<double, int>> cand;
+  const uint32_t k_lo = (uint32_t)layer * (uint32_t)L_.n_experts;
+  const uint32_t k_hi = k_lo + (uint32_t)L_.n_experts;
+  for (int s = 0; s < (int)slots_.size(); s++) {
+    const Slot& x = slots_[s];
+    if (x.cls != c) continue;
+    if (x.pinned) {
+      if (x.key >= k_lo && x.key < k_hi) already_l++;
+      continue;
+    }
+    unpinned++;
+    if (x.state == Ready && x.key >= k_lo && x.key < k_hi) cand.push_back({access_[x.key], s});
+  }
+  const int can_pin = std::min(cap_l - already_l, unpinned - keep);
+  if (can_pin <= 0 || cand.empty()) return 0;
+  std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+  int pc = 0;
+  for (auto& pr : cand) {
+    if (pc >= can_pin) break;
+    Slot& x = slots_[pr.second];
+    x.pinned = true; x.res_pin = true;
+    p_->policy->on_evict(pr.second, x.key);
+    pc++;
+  }
+  return pc;
+}
+
 void ExpertCache::unpin_resident() {
   std::lock_guard<std::mutex> g(mu_);
   for (int s = 0; s < (int)slots_.size(); s++) {

@@ -194,6 +194,8 @@ class ExpertCache {
   // Same, scaled by layers in each class: leaves max(min_per_class, keep_per_layer * class.layers.size()) unpinned
   // so small/1-layer classes still pin hot experts instead of pinning 0.
   int pin_resident_per_layer(int keep_per_layer, int min_per_class = 32);
+  // Balanced per-layer pinning: pin up to (class_slots - keep) / n_layers_in_class hottest resident slots of `layer`.
+  int pin_layer_resident(int layer, int keep_per_layer, int min_per_class = 320);
   void unpin_resident();
   bool contains(int layer, int expert) const;       // present (ready or loading)
   void drain();                                     // wait until no load is in flight

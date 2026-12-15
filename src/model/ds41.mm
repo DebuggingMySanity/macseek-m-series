@@ -376,11 +376,12 @@ int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* log
     // Scan-resistant expert cache across chunks (MACSEEK_PF_PIN=1): pin hot resident experts per class, scaled by
     // the number of layers in each class so multi-class models (e.g. 1214's 8 quant combos) pin in every class.
     static const bool pf_pin = env_int("MACSEEK_PF_PIN", 1) != 0;
+    static const bool pf_pin_bal = env_int("MACSEEK_PF_PIN_BALANCED", 1) != 0;
     static const bool pf_pin_flat = getenv("MACSEEK_PF_PIN_FREE") != nullptr;
     static const int pf_pin_free = (int)env_int("MACSEEK_PF_PIN_FREE", 1200);
     static const int pf_pin_free_pl = (int)env_int("MACSEEK_PF_PIN_FREE_PER_LAYER", 30);
     static const int pf_pin_min = (int)env_int("MACSEEK_PF_PIN_MIN_CLASS", 320);
-    if (pf_pin && m >= 1024) {
+    if (pf_pin && !pf_pin_bal && m >= 1024) {
       pinned_ += pf_pin_flat ? cache_->pin_resident(pf_pin_free) : cache_->pin_resident_per_layer(pf_pin_free_pl, pf_pin_min);
     }
     if (progress_) progress_(i + m, n);
@@ -398,11 +399,12 @@ int32_t Model::prefill_topk(const int32_t* toks, int n, int k, float temperature
     next_n_ = last ? 0 : std::min(o_.max_chunk, n - i - m);
     next = forward(toks + i, m, nullptr, nullptr, temperature, 0, last ? &out : nullptr, last ? k : 0);
     static const bool pf_pin = env_int("MACSEEK_PF_PIN", 1) != 0;
+    static const bool pf_pin_bal = env_int("MACSEEK_PF_PIN_BALANCED", 1) != 0;
     static const bool pf_pin_flat = getenv("MACSEEK_PF_PIN_FREE") != nullptr;
     static const int pf_pin_free = (int)env_int("MACSEEK_PF_PIN_FREE", 1200);
     static const int pf_pin_free_pl = (int)env_int("MACSEEK_PF_PIN_FREE_PER_LAYER", 30);
     static const int pf_pin_min = (int)env_int("MACSEEK_PF_PIN_MIN_CLASS", 320);
-    if (pf_pin && m >= 1024) {
+    if (pf_pin && !pf_pin_bal && m >= 1024) {
       pinned_ += pf_pin_flat ? cache_->pin_resident(pf_pin_free) : cache_->pin_resident_per_layer(pf_pin_free_pl, pf_pin_min);
     }
     if (progress_) progress_(i + m, n);
@@ -1236,6 +1238,13 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         (void)total;
       }
       for (auto& x : encs) if (x) { x->wait(); moe_gpu_ms += x->gpu_ms(); }
+      static const bool pf_pin_l = env_int("MACSEEK_PF_PIN", 1) != 0;
+      static const bool pf_pin_bal_l = env_int("MACSEEK_PF_PIN_BALANCED", 1) != 0;
+      static const int pf_pin_pl_l = (int)env_int("MACSEEK_PF_PIN_FREE_PER_LAYER", 30);
+      static const int pf_pin_min_l = (int)env_int("MACSEEK_PF_PIN_MIN_CLASS", 320);
+      if (pf_pin_l && pf_pin_bal_l && n >= 1024) {
+        pinned_ += cache_->pin_layer_resident(l, pf_pin_pl_l, pf_pin_min_l);
+      }
       if (ngroups == 0) { /* impossible: every token routes to 6 experts */ }
       e = std::make_unique<Enc>();
     }
