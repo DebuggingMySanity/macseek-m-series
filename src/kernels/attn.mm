@@ -20,8 +20,8 @@ struct TopkArgs { int n, k, list_mode; };
 struct IdxDec2Args { int pos, len, nvirt, actq, tiles_per_tg, cand_src, krows; };
 struct IdxDec2NArgs { int start, n, ratio, nvirt, tiles_per_tg, cand_src, krows, qrows, sc_stride, bsc_stride; };
 struct DecUnionArgs { int n, mask_words, cap, tpt, per_tg; };
-struct CompactUArgs { int k, cap, per_tg, sc_stride, cand_stride; };
-struct FinalUArgs { int k, sc_stride, cand_stride; };
+struct CompactUArgs { int k, cap, per_tg, sc_stride, cand_stride, start, ratio, mode; };
+struct FinalUArgs { int k, sc_stride, cand_stride, start, ratio, mode; };
 struct CompactArgs { int n, k, cap, per_tg; };
 struct FinalArgs { int n, k, list_mode; };
 struct IdxQArgs { int start, n, actq; };
@@ -368,14 +368,14 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
       e.set_buffer(6, s.ucount); e.set_buffer(7, s.dec_hist); e.set_value(8, a);
       e.dispatch_indirect(s.ucount, 16, 128);
       e.barrier();
-      CompactUArgs cu{kTopk, s.opt.dec_cand_cap, per_tg, (int)(sc_stride / 4), 2 * s.opt.dec_cand_cap};
+      CompactUArgs cu{kTopk, s.opt.dec_cand_cap, per_tg, (int)(sc_stride / 4), 2 * s.opt.dec_cand_cap, start, r, 0};
       e.set_pipeline(p_comp_u);
       e.set_buffer(0, s.dec_scores); e.set_buffer(1, s.dec_hist);
       e.set_buffer(2, s.dec_ctl); e.set_buffer(3, s.dec_sel);
       e.set_buffer(4, s.dec_cand); e.set_buffer(5, s.ucount); e.set_value(6, cu);
       e.dispatch_indirect(s.ucount, 32, 256);
       e.barrier();
-      FinalUArgs fu{kTopk, (int)(sc_stride / 4), 2 * s.opt.dec_cand_cap};
+      FinalUArgs fu{kTopk, (int)(sc_stride / 4), 2 * s.opt.dec_cand_cap, start, r, 0};
       e.set_pipeline(p_fin_u);
       e.set_buffer(0, s.dec_scores); e.set_buffer(1, s.dec_hist);
       e.set_buffer(2, s.dec_ctl); e.set_buffer(3, s.dec_sel);
@@ -396,6 +396,7 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
       e.dispatch_groups(n, 1, 1, 128);
       e.barrier();
       const int nvirt_max = (start + n) / r;
+      const int nblocks_max = (nvirt_max + kCandBS - 1) / kCandBS;
       const int tpt = (int)env_int("MACSEEK_VERIFY_IDX_TPT", 4);
       const int tiles = (nvirt_max + 63) / 64;
       const int nq2 = std::max(8, (s.opt.max_chunk + 1) / 2 * 2);
@@ -406,6 +407,35 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
       e.set_buffer(3, s.dec_scores); e.set_buffer(4, s.dec_bscores);
       e.set_buffer(5, s.dec_hist); e.set_value(6, a);
       e.dispatch_groups((tiles + tpt - 1) / tpt, 1, 1, 128);
+      e.barrier();
+      // Stage 2 & 3 (2D batched across all n tokens — eliminates 16-36 per-token dispatches/step!)
+      const int per_tg = 4096;
+      CompactUArgs cu0{kTopk, s.opt.dec_cand_cap, per_tg, (int)(sc_stride / 4), 2 * s.opt.dec_cand_cap, start, r, 1};
+      e.set_pipeline(p_comp_u);
+      e.set_buffer(0, s.dec_scores); e.set_buffer(1, s.dec_hist);
+      e.set_buffer(2, s.dec_ctl); e.set_buffer(3, s.dec_sel);
+      e.set_buffer(4, s.dec_cand); e.set_buffer(5, s.ucount); e.set_value(6, cu0);
+      e.dispatch_groups((nvirt_max + per_tg - 1) / per_tg, n, 1, 256);
+      if (cs) {
+        CompactUArgs cu1{kCandBlocks, s.opt.dec_cand_cap, per_tg, (int)(bsc_stride / 4), 2 * s.opt.dec_cand_cap, start, r, 2};
+        e.set_buffer(0, s.dec_bscores); e.set_value(6, cu1);
+        e.dispatch_groups((nblocks_max + per_tg - 1) / per_tg, n, 1, 256);
+      }
+      e.barrier();
+      FinalUArgs fu0{kTopk, (int)(sc_stride / 4), 2 * s.opt.dec_cand_cap, start, r, 1};
+      e.set_pipeline(p_fin_u);
+      e.set_buffer(0, s.dec_scores); e.set_buffer(1, s.dec_hist);
+      e.set_buffer(2, s.dec_ctl); e.set_buffer(3, s.dec_sel);
+      e.set_buffer(4, s.dec_cand); e.set_buffer(5, s.ulist);
+      e.set_buffer(6, s.ucount); e.set_buffer(7, s.topk); e.set_value(8, fu0);
+      e.dispatch_groups(n, 1, 1, 1024);
+      if (cs) {
+        FinalUArgs fu1{kCandBlocks, (int)(bsc_stride / 4), 2 * s.opt.dec_cand_cap, start, r, 2};
+        e.set_buffer(0, s.dec_bscores); e.set_buffer(7, s.cand_list); e.set_value(8, fu1);
+        e.dispatch_groups(n, 1, 1, 1024);
+      }
+      e.barrier();
+      return;
     } else {
       for (int t = 0; t < n; t++) {
         const int pos = start + t;

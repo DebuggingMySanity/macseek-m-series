@@ -1350,23 +1350,25 @@ kernel void attn_idx_score_dec2_list_n(device half* Qi [[buffer(0)]], device con
   }
 }
 
-// 2D batched compact + final for union list-mode verify (reads dynamic nn = ucount[0] * 8).
-struct AttnCompactUArgs { int k, cap, per_tg, sc_stride, cand_stride; };
+// 2D batched compact + final for both union list-mode (mode=0) and full-scan verify (mode=1 keys, mode=2 blocks).
+struct AttnCompactUArgs { int k, cap, per_tg, sc_stride, cand_stride, start, ratio, mode; };
 kernel void attn_topk_compact_u(device const float* scores [[buffer(0)]], device const uint* hist [[buffer(1)]],
                                 device atomic_uint* ctl [[buffer(2)]], device int* sel [[buffer(3)]],
                                 device uint2* cand [[buffer(4)]], device const int* ucount [[buffer(5)]],
                                 constant AttnCompactUArgs& a [[buffer(6)]],
                                 uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
                                 ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) {
-  const int nn = ucount[0] * 8;
+  const int q = int(tg.y);
+  const int len_q = (a.start + q + 1) / a.ratio;
+  const int nn = a.mode == 0 ? (ucount[0] * 8) : (a.mode == 1 ? len_q : ((len_q + 7) / 8));
   const int i0 = int(tg.x) * a.per_tg;
   if (i0 >= nn) return;
-  const int q = int(tg.y);
+  const int p = a.mode == 2 ? 1 : 0;
   device const float* sc_q = scores + (size_t)q * a.sc_stride;
-  device const uint* h_q = hist + (size_t)q * 8192;
-  device atomic_uint* ctl_q = ctl + (size_t)q * 8;
-  device int* sel_q = sel + (size_t)q * 4096;
-  device uint2* cand_q = cand + (size_t)q * a.cand_stride;
+  device const uint* h_q = hist + (size_t)q * 8192 + (size_t)p * 4096;
+  device atomic_uint* ctl_q = ctl + (size_t)q * 8 + (size_t)p * 4;
+  device int* sel_q = sel + (size_t)q * 4096 + (size_t)p * 2048;
+  device uint2* cand_q = cand + (size_t)q * a.cand_stride + (size_t)p * (a.cand_stride / 2);
   threadgroup uint tmp[40];
   uint b0, above, total;
   attn_hist_threshold(h_q, a.k, tmp, t, sg, ln, b0, above, total);
@@ -1385,7 +1387,7 @@ kernel void attn_topk_compact_u(device const float* scores [[buffer(0)]], device
   }
 }
 
-struct AttnFinalUArgs { int k, sc_stride, cand_stride; };
+struct AttnFinalUArgs { int k, sc_stride, cand_stride, start, ratio, mode; };
 kernel void attn_topk_final_u(device const float* scores [[buffer(0)]], device uint* hist [[buffer(1)]],
                               device uint* ctl [[buffer(2)]], device const int* sel [[buffer(3)]],
                               device const uint2* cand [[buffer(4)]], device const int* ulist [[buffer(5)]],
@@ -1394,12 +1396,14 @@ kernel void attn_topk_final_u(device const float* scores [[buffer(0)]], device u
                               uint q [[threadgroup_position_in_grid]],
                               ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                               ushort ln [[thread_index_in_simdgroup]]) {
-  const int nn = ucount[0] * 8;
+  const int len_q = (a.start + int(q) + 1) / a.ratio;
+  const int nn = a.mode == 0 ? (ucount[0] * 8) : (a.mode == 1 ? len_q : ((len_q + 7) / 8));
+  const int p = a.mode == 2 ? 1 : 0;
   device const float* sc_q = scores + (size_t)q * a.sc_stride;
-  device uint* h_q = hist + (size_t)q * 8192;
-  device uint* ctl_q = ctl + (size_t)q * 8;
-  device const int* sel_q = sel + (size_t)q * 4096;
-  device const uint2* cand_q = cand + (size_t)q * a.cand_stride;
+  device uint* h_q = hist + (size_t)q * 8192 + (size_t)p * 4096;
+  device uint* ctl_q = ctl + (size_t)q * 8 + (size_t)p * 4;
+  device const int* sel_q = sel + (size_t)q * 4096 + (size_t)p * 2048;
+  device const uint2* cand_q = cand + (size_t)q * a.cand_stride + (size_t)p * (a.cand_stride / 2);
   device int* out_q = out + (size_t)q * a.k;
   threadgroup uint lhist[2048];
   threadgroup uint tmp[40];
@@ -1449,7 +1453,7 @@ kernel void attn_topk_final_u(device const float* scores [[buffer(0)]], device u
   attn_sort_int(oidx, m, 2048, tid);
   for (int i = tid; i < a.k; i += 1024) {
     int v = i < m ? oidx[i] : -1;
-    if (v >= 0) v = ulist[v >> 3] * 8 + (v & 7);
+    if (v >= 0 && a.mode == 0) v = ulist[v >> 3] * 8 + (v & 7);
     out_q[i] = v;
   }
   for (int b = tid; b < 4096; b += 1024) h_q[b] = 0;
