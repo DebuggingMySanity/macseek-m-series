@@ -19,6 +19,9 @@ struct IdxDecArgs { int pos, len, nvirt, list_mode, actq, tiles_per_tg, cand_src
 struct TopkArgs { int n, k, list_mode; };
 struct IdxDec2Args { int pos, len, nvirt, actq, tiles_per_tg, cand_src, krows; };
 struct IdxDec2NArgs { int start, n, ratio, nvirt, tiles_per_tg, cand_src, krows, qrows, sc_stride, bsc_stride; };
+struct DecUnionArgs { int n, mask_words, cap; };
+struct CompactUArgs { int k, cap, per_tg, sc_stride, cand_stride; };
+struct FinalUArgs { int k, sc_stride, cand_stride; };
 struct CompactArgs { int n, k, cap, per_tg; };
 struct FinalArgs { int n, k, list_mode; };
 struct IdxQArgs { int start, n, actq; };
@@ -118,7 +121,7 @@ void init(State& s, const Options& o) {
   s.dec_sel = d.alloc((size_t)kVMax * 2 * 2048 * 4, "attn.dec_sel");
   s.dec_cand = AS((size_t)kVMax * 2 * o.dec_cand_cap * 8, "attn.dec_cand");
   s.cand_list = d.alloc((size_t)8 * kCandBlocks * 4, "attn.cand_list");
-  s.cand_mask = AS((size_t)nmax * s.mask_words * 4, "attn.cand_mask");
+  s.cand_mask = AS((size_t)std::max(8, nmax) * s.mask_words * 4, "attn.cand_mask");
   s.Qi = AS((size_t)nq2 * kIH * kID * 2, "attn.Qi");
   s.wq = AS((size_t)nq2 * kIH * 4, "attn.wq");
   s.S = AS((size_t)nmax * o.key_chunk * 4, "attn.S");
@@ -156,7 +159,7 @@ void init(State& s, const Options& o) {
     if (bad) fprintf(stderr, "attn: cooperative-tensor layout differs from the assumed one (%d); using the TG-memory scorer\n", bad);
     d.release(qa); d.release(kb); d.release(r);
   }
-  s.ulist = AS((size_t)(nq2 / 2) * kUnionCap * 4, "attn.ulist");
+  s.ulist = AS(std::max<size_t>((size_t)(nq2 / 2) * kUnionCap * 4, (size_t)16384 * 5 + 256), "attn.ulist");
   s.ucount = AS((size_t)(nq2 / 2) * 4, "attn.ucount");
   s.dec_cnt = d.alloc(8 * 64, "attn.dec_cnt");
 }
@@ -315,6 +318,10 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   static void* p_dec2_l = Device::get().pipeline("attn_idx_score_dec2_list");
   static void* p_dec2 = Device::get().pipeline("attn_idx_score_dec2");
   static void* p_dec2_n = Device::get().pipeline("attn_idx_score_dec2_n");
+  static void* p_dec2_ln = Device::get().pipeline("attn_idx_score_dec2_list_n");
+  static void* p_union_n = Device::get().pipeline("attn_dec_cand_union_n");
+  static void* p_comp_u = Device::get().pipeline("attn_topk_compact_u");
+  static void* p_fin_u = Device::get().pipeline("attn_topk_final_u");
   static void* p_qprep = Device::get().pipeline("attn_idx_qprep");
   static void* p_comp = Device::get().pipeline("attn_topk_compact");
   static void* p_fin = Device::get().pipeline("attn_topk_final");
@@ -327,6 +334,58 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   const size_t cand_stride = (size_t)2 * s.opt.dec_cand_cap * 8;
   const int len0 = (start + 1) / r;
   if (s.opt.dec_fast_index && len0 > 0 && n <= 8) {
+    // Batched candidate-list path (layers 24, 28, 32, 36): union cand_list[0..n-1] ONCE at L24, then gather each
+    // 64-key union tile ONCE into Kg for all n tokens + 2D compact/final (3-4x less DRAM, 0-ULP bit-exact!).
+    static const bool batch_list = env_int("MACSEEK_VERIFY_BATCH_LIST", 1) != 0;
+    if (lm && batch_list && n >= 2) {
+      const int len_max = (start + n) / r;
+      const int nblocks_max = (len_max + kCandBS - 1) / kCandBS;
+      const int cap = std::min(n * kCandBlocks, nblocks_max);
+      const Buffer utmask = s.ulist.sub((size_t)cap * 4, (size_t)cap + 64);
+      IdxQArgs qa{start, n, s.opt.actq ? 1 : 0};
+      e.set_pipeline(p_qprep);
+      e.set_buffer(0, iq); e.set_buffer(1, iw); e.set_buffer(2, tab_of(s, L));
+      e.set_buffer(3, s.Qi); e.set_buffer(4, s.wq); e.set_value(5, qa);
+      e.dispatch_groups(n, 1, 1, 128);
+      if (L == 24) {
+        DecUnionArgs ua{n, (nblocks_max + 31) / 32, cap};
+        e.set_pipeline(p_union_n);
+        e.set_buffer(0, s.cand_list); e.set_buffer(1, s.cand_mask);
+        e.set_buffer(2, s.ulist); e.set_buffer(3, utmask);
+        e.set_buffer(4, s.ucount); e.set_value(5, ua);
+        e.dispatch_groups(1, 1, 1, 1024);
+      }
+      e.barrier();
+      const int nvirt_cap = cap * kCandBS;
+      const int tpt = (int)env_int("MACSEEK_VERIFY_LIST_TPT", 4);
+      const int tiles = (nvirt_cap + 63) / 64;
+      const int nq2 = std::max(8, (s.opt.max_chunk + 1) / 2 * 2);
+      IdxDec2NArgs a{start, n, r, nvirt_cap, tpt, 0, s.cap[sl] + kRowPad, nq2 * kIH,
+                     (int)(sc_stride / 4), (int)(bsc_stride / 4)};
+      e.set_pipeline(p_dec2_ln);
+      e.set_buffer(0, s.Qi); e.set_buffer(1, s.wq); e.set_buffer(2, s.ikey[sl]);
+      e.set_buffer(3, s.dec_scores); e.set_buffer(4, s.ulist); e.set_buffer(5, utmask);
+      e.set_buffer(6, s.ucount); e.set_buffer(7, s.dec_hist); e.set_value(8, a);
+      e.dispatch_groups((tiles + tpt - 1) / tpt, 1, 1, 128);
+      e.barrier();
+      const int per_tg = 4096;
+      CompactUArgs cu{kTopk, s.opt.dec_cand_cap, per_tg, (int)(sc_stride / 4), 2 * s.opt.dec_cand_cap};
+      e.set_pipeline(p_comp_u);
+      e.set_buffer(0, s.dec_scores); e.set_buffer(1, s.dec_hist);
+      e.set_buffer(2, s.dec_ctl); e.set_buffer(3, s.dec_sel);
+      e.set_buffer(4, s.dec_cand); e.set_buffer(5, s.ucount); e.set_value(6, cu);
+      e.dispatch_groups((nvirt_cap + per_tg - 1) / per_tg, n, 1, 256);
+      e.barrier();
+      FinalUArgs fu{kTopk, (int)(sc_stride / 4), 2 * s.opt.dec_cand_cap};
+      e.set_pipeline(p_fin_u);
+      e.set_buffer(0, s.dec_scores); e.set_buffer(1, s.dec_hist);
+      e.set_buffer(2, s.dec_ctl); e.set_buffer(3, s.dec_sel);
+      e.set_buffer(4, s.dec_cand); e.set_buffer(5, s.ulist);
+      e.set_buffer(6, s.ucount); e.set_buffer(7, s.topk); e.set_value(8, fu);
+      e.dispatch_groups(n, 1, 1, 1024);
+      e.barrier();
+      return;
+    }
     // Stage 1: score all n tokens concurrently. On full-scan layers (2, 8, 14, 20), use batched attn_idx_score_dec2_n
     // which reads each 64-key tile of ikey ONCE into TG memory for all n tokens (4x-8x less DRAM traffic, 0-ULP exact!).
     static const bool batch_idx = env_int("MACSEEK_VERIFY_BATCH_IDX", 1) != 0;

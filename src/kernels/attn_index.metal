@@ -1215,3 +1215,228 @@ kernel void attn_idx_score_dec2_list(device const float* qraw [[buffer(0)]], dev
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
+
+// ---- Wave 10C: Batched candidate-list verify indexer (layers 24, 28, 32, 36) ----
+// 1-TG union of n <= 8 sorted cand_list[q][0..2047] -> sorted ulist[0..ucount) + per-block 8-bit membership mask utmask.
+struct AttnDecUnionArgs { int n, mask_words, cap; };
+kernel void attn_dec_cand_union_n(device const int* cand_list [[buffer(0)]],
+                                  device atomic_uint* cand_mask [[buffer(1)]],
+                                  device int* ulist [[buffer(2)]], device uchar* utmask [[buffer(3)]],
+                                  device int* ucount [[buffer(4)]], constant AttnDecUnionArgs& a [[buffer(5)]],
+                                  ushort tid [[thread_index_in_threadgroup]],
+                                  ushort sg [[simdgroup_index_in_threadgroup]],
+                                  ushort ln [[thread_index_in_simdgroup]]) {
+  threadgroup uint tmp[40];
+  const int total_w = a.n * a.mask_words;
+  for (int i = tid; i < total_w; i += 1024) atomic_store_explicit(&cand_mask[i], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_device);
+  const int total_c = a.n * 2048;
+  for (int i = tid; i < total_c; i += 1024) {
+    const int q = i >> 11;
+    const int blk = cand_list[i];
+    if (blk >= 0 && (blk >> 5) < a.mask_words)
+      atomic_fetch_or_explicit(&cand_mask[(size_t)q * a.mask_words + (blk >> 5)], 1u << (blk & 31), memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_device);
+  int base = 0;
+  for (int w0 = 0; w0 < a.mask_words; w0 += 1024) {
+    const int w = w0 + int(tid);
+    uint bm[8];
+    uint bits = 0u;
+    for (int q = 0; q < a.n; q++) {
+      uint v = w < a.mask_words ? atomic_load_explicit(&cand_mask[(size_t)q * a.mask_words + w], memory_order_relaxed) : 0u;
+      bm[q] = v;
+      bits |= v;
+    }
+    uint tot;
+    uint ex = attn_scan_excl(popcount(bits), tmp, sg, ln, 32, tot);
+    int o = base + int(ex);
+    while (bits) {
+      const int b = ctz(bits);
+      bits &= bits - 1;
+      uchar tm = 0;
+      for (int q = 0; q < a.n; q++) tm |= uchar(((bm[q] >> b) & 1u) << q);
+      if (o < a.cap) { ulist[o] = w * 32 + b; utmask[o] = tm; }
+      o++;
+    }
+    base += int(tot);
+  }
+  if (tid == 0) ucount[0] = min(base, a.cap);
+}
+
+// Batched candidate-list scorer: gathers each 64-key tile of the sorted block union ONCE into Kg for all n tokens!
+// 0-ULP bit-exact to n calls of attn_idx_score_dec2_list (identical matmul2d(32,64,128) & h=0..31 sum order).
+kernel void attn_idx_score_dec2_list_n(device half* Qi [[buffer(0)]], device const float* wq [[buffer(1)]],
+                                       device const half* ikey [[buffer(2)]], device float* scores [[buffer(3)]],
+                                       device const int* ulist [[buffer(4)]], device const uchar* utmask [[buffer(5)]],
+                                       device const int* ucount [[buffer(6)]], device atomic_uint* hist [[buffer(7)]],
+                                       constant AttnIdxDec2NArgs& a [[buffer(8)]],
+                                       uint tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup half Kg[64 * ATTN_ID];
+  threadgroup float T[ATTN_IH * 65];
+  const int nvirt = ucount[0] * 8;
+  const int k_first = int(tg) * a.tiles_per_tg * 64;
+  if (k_first >= nvirt) return;
+  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Qi, dextents<int32_t, 2>(ATTN_ID, a.qrows));
+  auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Kg, dextents<int32_t, 2>(ATTN_ID, 64));
+  constexpr auto desc = matmul2d_descriptor(ATTN_IH, 64, ATTN_ID, false, true, false);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  for (int tt = 0; tt < a.tiles_per_tg; tt++) {
+    const int k0 = k_first + tt * 64;
+    if (k0 >= nvirt) break;
+    {  // 1x gather of 8 union blocks x 8 keys x 128 dims into Kg
+      int kl = t >> 1, part = t & 1, v = k0 + kl;
+      int blk = v < nvirt ? ulist[v >> 3] : -1;
+      threadgroup uint4* dst = (threadgroup uint4*)(Kg + kl * ATTN_ID + part * 64);
+      if (blk >= 0) {
+        device const uint4* src = (device const uint4*)(ikey + (size_t)(blk * 8 + (v & 7)) * ATTN_ID + part * 64);
+        for (int j = 0; j < 8; j++) dst[j] = src[j];
+      } else {
+        for (int j = 0; j < 8; j++) dst[j] = uint4(0);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int v_t = k0 + int(t);
+    const int blk_t = (t < 64 && v_t < nvirt) ? ulist[v_t >> 3] : -1;
+    const uchar tm_t = (t < 64 && v_t < nvirt) ? utmask[v_t >> 3] : 0;
+    const int pos_t = blk_t * 8 + (int(t) & 7);
+    for (int q = 0; q < a.n; q++) {
+      auto mA = tA.template slice<ATTN_ID, ATTN_IH>(0, q * ATTN_IH);
+      auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(tB), float>();
+      for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
+      op.run(mA, tB, cT);
+      device const float* wq_q = wq + q * ATTN_IH;
+      for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+          auto id = cT.get_multidimensional_index(i);
+          T[id[1] * 65 + id[0]] = max(cT[i], 0.0f) * wq_q[id[1]];
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (t < 64) {
+        float s = 0;
+        for (int h = 0; h < ATTN_IH; h++) s += T[h * 65 + t];
+        const int len_q = (a.start + q + 1) / a.ratio;
+        const bool valid = blk_t >= 0 && ((tm_t >> q) & 1u) != 0 && pos_t < len_q;
+        float sc = valid ? s : -INFINITY;
+        if (v_t < nvirt) scores[(size_t)q * a.sc_stride + v_t] = sc;
+        const uint bin = attn_fkey(sc) >> 20;
+        const bool is_z = valid && (sc == 0.0f);
+        const uint zmask = uint(simd_vote::vote_t(simd_ballot(is_z)));
+        if (is_z) {
+          if (uint(t & 31) == ctz(zmask))
+            atomic_fetch_add_explicit(&hist[(size_t)q * 8192 + bin], popcount(zmask), memory_order_relaxed);
+        } else if (valid) {
+          atomic_fetch_add_explicit(&hist[(size_t)q * 8192 + bin], 1u, memory_order_relaxed);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+// 2D batched compact + final for union list-mode verify (reads dynamic nn = ucount[0] * 8).
+struct AttnCompactUArgs { int k, cap, per_tg, sc_stride, cand_stride; };
+kernel void attn_topk_compact_u(device const float* scores [[buffer(0)]], device const uint* hist [[buffer(1)]],
+                                device atomic_uint* ctl [[buffer(2)]], device int* sel [[buffer(3)]],
+                                device uint2* cand [[buffer(4)]], device const int* ucount [[buffer(5)]],
+                                constant AttnCompactUArgs& a [[buffer(6)]],
+                                uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
+                                ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) {
+  const int nn = ucount[0] * 8;
+  const int i0 = int(tg.x) * a.per_tg;
+  if (i0 >= nn) return;
+  const int q = int(tg.y);
+  device const float* sc_q = scores + (size_t)q * a.sc_stride;
+  device const uint* h_q = hist + (size_t)q * 8192;
+  device atomic_uint* ctl_q = ctl + (size_t)q * 8;
+  device int* sel_q = sel + (size_t)q * 4096;
+  device uint2* cand_q = cand + (size_t)q * a.cand_stride;
+  threadgroup uint tmp[40];
+  uint b0, above, total;
+  attn_hist_threshold(h_q, a.k, tmp, t, sg, ln, b0, above, total);
+  const int i1 = min(nn, i0 + a.per_tg);
+  for (int i = i0 + t; i < i1; i += 256) {
+    uint kk = attn_fkey(sc_q[i]);
+    if (kk == 0u) continue;
+    uint bin = kk >> 20;
+    if (bin > b0) {
+      uint sl = atomic_fetch_add_explicit(&ctl_q[0], 1u, memory_order_relaxed);
+      sel_q[sl] = i;
+    } else if (bin == b0) {
+      uint sl = atomic_fetch_add_explicit(&ctl_q[1], 1u, memory_order_relaxed);
+      if (sl < uint(a.cap)) cand_q[sl] = uint2(kk, uint(i)); else atomic_store_explicit(&ctl_q[2], 1u, memory_order_relaxed);
+    }
+  }
+}
+
+struct AttnFinalUArgs { int k, sc_stride, cand_stride; };
+kernel void attn_topk_final_u(device const float* scores [[buffer(0)]], device uint* hist [[buffer(1)]],
+                              device uint* ctl [[buffer(2)]], device const int* sel [[buffer(3)]],
+                              device const uint2* cand [[buffer(4)]], device const int* ulist [[buffer(5)]],
+                              device const int* ucount [[buffer(6)]], device int* out [[buffer(7)]],
+                              constant AttnFinalUArgs& a [[buffer(8)]],
+                              uint q [[threadgroup_position_in_grid]],
+                              ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort ln [[thread_index_in_simdgroup]]) {
+  const int nn = ucount[0] * 8;
+  device const float* sc_q = scores + (size_t)q * a.sc_stride;
+  device uint* h_q = hist + (size_t)q * 8192;
+  device uint* ctl_q = ctl + (size_t)q * 8;
+  device const int* sel_q = sel + (size_t)q * 4096;
+  device const uint2* cand_q = cand + (size_t)q * a.cand_stride;
+  device int* out_q = out + (size_t)q * a.k;
+  threadgroup uint lhist[2048];
+  threadgroup uint tmp[40];
+  threadgroup uint okey[2048];
+  threadgroup int oidx[2048];
+  threadgroup atomic_int ocnt;
+  threadgroup int flag;
+  const int nsel = int(ctl_q[0]), ncand = int(ctl_q[1]);
+  const bool overflow = ctl_q[2] != 0u;
+  int m = 0;
+  if (tid == 0) flag = 0;
+  if (!overflow) {
+    for (int i = tid; i < nsel; i += 1024) oidx[i] = sel_q[i];
+    const int need = min(a.k, nsel + ncand) - nsel;
+    AttnSrcCand src{cand_q};
+    threadgroup uint* ok2 = okey;
+    threadgroup int* oi2 = oidx + nsel;
+    if (need > 0) {
+      attn_select(src, ncand, need, lhist, tmp, ok2, oi2, &ocnt, tid, sg, ln);
+      if (need < ncand) {
+        if (tid == 0) { tmp[37] = 0xFFFFFFFFu; tmp[38] = 0u; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint mn = 0xFFFFFFFFu;
+        for (int i = tid; i < need; i += 1024) mn = min(mn, ok2[i]);
+        mn = simd_min(mn);
+        if (ln == 0) atomic_fetch_min_explicit((threadgroup atomic_uint*)&tmp[37], mn, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint T = tmp[37];
+        uint unsel = 0;
+        for (int i = tid; i < ncand; i += 1024) unsel += cand_q[i].x == T ? 1u : 0u;
+        for (int i = tid; i < need; i += 1024) unsel -= ok2[i] == T ? 1u : 0u;
+        unsel = simd_sum(unsel);
+        if (ln == 0) atomic_fetch_add_explicit((threadgroup atomic_uint*)&tmp[38], unsel, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0 && tmp[38] != 0u) flag = 1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+    m = nsel + max(need, 0);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (overflow || flag) {
+    AttnSrcScores src{sc_q};
+    attn_select(src, nn, a.k, lhist, tmp, okey, oidx, &ocnt, tid, sg, ln);
+    m = atomic_load_explicit(&ocnt, memory_order_relaxed);
+  }
+  attn_sort_int(oidx, m, 2048, tid);
+  for (int i = tid; i < a.k; i += 1024) {
+    int v = i < m ? oidx[i] : -1;
+    if (v >= 0) v = ulist[v >> 3] * 8 + (v & 7);
+    out_q[i] = v;
+  }
+  for (int b = tid; b < 4096; b += 1024) h_q[b] = 0;
+  if (tid < 4) ctl_q[tid] = 0;
+}
