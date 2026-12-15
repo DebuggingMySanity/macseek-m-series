@@ -194,9 +194,9 @@ kernel void arch_hc_step_n(device const float* h_in [[buffer(0)]],
                            ushort sg [[simdgroup_index_in_threadgroup]],
                            ushort lane [[thread_index_in_simdgroup]]) {
   const uint S = max(1u, p.row_splits);
-  const uint tg_per_tok = p.n_groups * S;
-  const uint tok = tg_flat / tg_per_tok;
-  const uint tgi = tg_flat - tok * tg_per_tok;
+  // Co-schedule all n tokens on the same dim/row chunk tgi so the 1.97 MB F32 fn matrix stays hot in L2 (n-fold less DRAM!)
+  const uint tok = tg_flat % p.n_tokens;
+  const uint tgi = tg_flat / p.n_tokens;
   const bool bcast_mix = (p.fused & 2u) != 0;
   h_in += (ulong)tok * ARCH_HCD;
   h_out += (ulong)tok * ARCH_HCD;
