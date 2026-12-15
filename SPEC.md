@@ -139,7 +139,9 @@ src/store/     weights.*       loads resident (dense) tensors into arena buffers
                                (full API + bench numbers: docs/modules/store.md)
 src/kernels/   *.metal         all GPU kernels;  kernels.hpp/.mm  host-side `encode_*` functions (one per kernel family)
 src/model/     ds41.hpp/.mm    model state (KV rings, compressed caches, indexer caches, compressor states, engram hash
-                               history), forward_decode(token), forward_prefill(tokens chunk), save/load state snapshot
+                               history), decode(token), prefill(tokens chunk), verify_step(tokens, n) (0-ULP bit-exact
+                               multi-token verification), warmup_verify(max_k), save/load state snapshot
+               spec_drafter.hpp zero-weight multi-tier SpecDrafter v6.2 (S4+/S3/Resync/Byte/Tri/Bi/IDF-PPM/Ident/Indent)
 src/tok/       tokenizer.*     GPT-2 byte-level BPE from GGUF vocab+merges, pre-tokenizer `joyai-llm`, special tokens
                chat.*          DeepSeek V4.1 chat formatting (hard-coded, matches the GGUF jinja template)
                json.*          ordered JSON value/parser/serializer (Python json.dumps-exact), shared with server
@@ -164,8 +166,10 @@ bench/         microbenchmarks (membw, matvec, matmul, attention)
 Quant kernels live in `src/kernels/quant.hpp` (namespace `ms::q`, full docs: `docs/modules/quant.md`):
 1. `encode_matvec(e, qtype, W, rows, cols, x, y, accumulate=false, groups=1)`  y[rows] (+)= W[rows x cols] . x  (decode,
    n=1, F32 math). `groups=8` = block-diagonal attn_output_a (group g reads x[g*cols..]).
-2. `encode_matvec_n(e, qtype, W, rows, cols, X, Y, n, accumulate=false, groups=1)` n in 1..16; x staged as half;
-   n >= 8 (groups==1) is routed to the tensor-API tile path.
+2. `encode_matvec_n(e, qtype, W, rows, cols, X, Y, n, accumulate=false, groups=1)` n in 1..16; x staged as half
+   (PSO-cached; includes `Q4_0` for `P.pred_w`); n >= 8 (groups==1) is routed to the tensor-API tile path.
+   `encode_matvec_exact_n(...)` (n in 1..8): virtual-`ks` F32 TG-staged `x` matching `encode_matvec`'s exact reduction
+   order at 0-ULP for speculative verification.
 3. `encode_matmul(e, qtype, W, rows, cols, X[n x cols], Y[n x rows], n, accumulate=false)` prefill (any n; tuned for
    n >= 32): Metal 4 tensor API (MPP matmul2d), half operands / F32 accumulate. `encode_f32_to_f16` +
    `encode_matmul_h` let one converted X16 feed several matmuls. n >= 512: weight dequantized once to half + dense GEMM.
@@ -178,7 +182,7 @@ Quant kernels live in `src/kernels/quant.hpp` (namespace `ms::q`, full docs: `do
 7. Attention: indexer scoring (decode: split over positions; prefill: tiled q x k with causal mask), top-k (512 of up to
    200K; candidate-block select), sparse attention decode (64 heads x 512, rows = window ∪ selected, sink), sparse
    attention prefill (per query its own window + its own top-k).
-Supported qtypes: F32, F16, BF16, Q8_0, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, plus Q2_K / Q3_K / IQ4_NL (engram rows, GPU + CPU dequant) and Q5_K / Q6_K (`token_embd`).
+Supported qtypes: F32, F16, BF16, Q4_0, Q8_0, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, plus Q2_K / Q3_K / IQ4_NL (engram rows, GPU + CPU dequant) and Q5_K / Q6_K (`token_embd`).
 IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS need the iq1s_grid / iq2xxs_grid / iq2xs_grid / ksigns tables: generate them from the published format description
 (the grid values are data, not code — taking the table values is fine) and verify the CPU dequant against llama.cpp's
 `llama-quantize`-free path: `tools/oracle/dequant_check` (links libggml from Homebrew, test-only).
@@ -191,12 +195,13 @@ state (f32); engram token history. Exact attention layouts, API and switches: do
 bit-exactly (enables the 1-minute loop: load 200K snapshot, decode 128, time a 2K prefill chunk).
 
 ## 5. Memory plan (64 GB)
-OS/apps headroom >= 8 GB (never swap: check `sysctl vm.swapusage` before/after every run). Resident dense weights
-~5.5–6.2 GB (`5.46 GiB` on 1214 GSQ-RCO, `6.15 GiB` on 1017 UD-IQ1_S); `token_embd` stays pread-on-demand. Prefill
-activations/scratch share a unified 1 GiB aliased workspace (`pf_ws`, `MACSEEK_SCRATCH_ALIAS=1`), and `P.logits`
-allocates 1 row lazily (growing only for `macseek logits`), bringing pre-arena footprint to ~9.1 GiB. State at 200K
-< 1 GB. Expert slot arena = remainder, auto-capped at 38 GiB (`MACSEEK_ARENA_CAP_GB`) with `recommend_arena_bytes`.
-Engram row cache <= 0.5 GB.
+Unified GPU budget up to `60.0 GiB` (`MACSEEK_GPU_BUDGET_GB=60.0` with `iogpu.wired_limit_mb=62259`; never swap: check
+`sysctl vm.swapusage` before/after every run). Resident dense weights ~5.5–6.2 GiB (`5.46 GiB` on 1214 GSQ-RCO,
+`6.15 GiB` on Unsloth 1214 / 1017 `UD-IQ1_S`); `token_embd` stays pread-on-demand. Prefill activations/scratch share a
+unified 1 GiB aliased workspace (`pf_ws`, `MACSEEK_SCRATCH_ALIAS=1`), verify scratch uses ~8.5 MB lazily, and `P.logits`
+allocates 1 row lazily (growing only for `macseek logits`). State at 200K < 1 GB. Expert slot arena = remainder,
+auto-capped at `45.5 GiB` (`MACSEEK_ARENA_CAP_GB=45.5`, `45.40 GiB` actual = 6,440 slots = 41.9% residency on 1214
+`UD-IQ1_S`) with `recommend_arena_bytes(planned=2.0 GiB, headroom=3.0 GiB)`. Engram row cache <= 0.5 GB.
 
 ## 6. Correctness gates
 - (A) kernels: every kernel has a CPU reference (tests/ref) and a ctest with abs/rel tolerances on random data and the

@@ -46,13 +46,15 @@ CPU <-> running-kernel memory (`vis`, `pingpong`):
 
 ## What is implemented
 
-`MACSEEK_DEC_SYNC=<mode>` sets the table decode path. The default is `event`.
+`MACSEEK_DEC_SYNC=<mode>` sets the table decode path. The current engine default is **`shared` (`2`)** combined with
+**Two-Phase `GU-first` I/O (`MACSEEK_DEC_TWOPHASE=1`, `MACSEEK_VERIFY_TWOPHASE=1`)** and late next-layer prefetch
+(`MACSEEK_DEC_LATE_PF=1`, `MACSEEK_VERIFY_LATE_PF=1`):
 
 | value | GPU sequence per layer | output |
 |---|---|---|
-| `event` / `0` (default, the old path) | attn side, router -> signal rdy -> wait go -> MoE (routed + shared fused) | reference |
+| `event` / `0` | attn side, router -> signal rdy -> wait go -> MoE (routed + shared fused) | reference |
 | `sgu` / `1` | attn side, router, updateFence A -> signal rdy -> [waitFence A, **shared expert gate/up**, updateFence B] -> wait go -> [waitFence B, routed gate/up + down (routed + shared)] | **bit-identical** to event |
-| `shared` / `2` | same, but the **whole shared expert** (gate/up + down, y += shared) runs in the gap; routed then does y += routed | same math, different float summation order |
+| `shared` / `2` **(default)** | same, with the **whole shared expert** (gate/up + down) in the gap; routed MoE then runs in two phases (`wait go` -> routed gate+up -> `wait go_dn` -> routed down) so gate+up overlaps SSD reads of down and CPU prefetch | bit-exact across `n=1` and `verify_step` |
 
 - The shared expert depends only on the FFN input, not on the routing. Running it while the CPU resolves the routed
   experts means the GPU usually reaches the `go` wait after the CPU has already set it (a satisfied wait, ~2-4 us).

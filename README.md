@@ -27,7 +27,7 @@ Paste this into Claude Code, Codex, OpenCode, or Cursor:
 Set up and launch MacSeek from https://github.com/arnavprabhu/MacSeek on this Mac:
 1. Check prerequisites: Apple Silicon with >=64 GB RAM, macOS 26+ (Metal 4), >=240 GB free disk on the internal SSD, Xcode CLT, cmake, ninja, and ccache (install missing Homebrew tools).
 2. Clone the repo (if not already in it), build Release (`cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build`), and run `ctest` inside `build/`.
-3. Check if DeepSeek-V4.1-Flash-1214 (AtomicChat GSQ-RCO IQ2_XXS-Engram-Q3_K, 7 splits) or 1017 (Unsloth UD-IQ1_S, 5 splits) is already on disk (`~/.cache/huggingface/hub`, `~/.omlx/models`, `~/Downloads`, etc.). If found, either point `MACSEEK_MODEL_DIR` to the folder holding all split `.gguf` files or move them into `~/.cache/macseek/models/`. If not found, install `huggingface_hub` and download `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` (`--include "IQ2_XXS-Engram-Q3_K/*.gguf"`).
+3. Check if DeepSeek-V4.1-Flash-1214 (Unsloth `UD-IQ1_S`, 5 splits, or AtomicChat GSQ-RCO `IQ2_XXS-Engram-Q3_K`, 7 splits) or 1017 is already on disk (`~/.omlx/models`, `~/.cache/huggingface/hub`, `~/Downloads`, etc.). If found, either point `MACSEEK_MODEL_DIR` to the folder holding all split `.gguf` files or move them into `~/.cache/macseek/models/`. If not found, install `huggingface_hub` and download `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` (`--include "UD-IQ1_S/*.gguf"`).
 4. Verify with a quick smoke test (`./build/macseek gen --chat -p "What is the capital of France?" -n 32`) confirming coherent output and zero swap growth, then start the chat server with `tools/serve.sh` and print the URL (http://127.0.0.1:8080) and the exact launch command for next time.
 ```
 
@@ -46,7 +46,25 @@ which experts the next layer will need before it asks for them.
 
 ## Results
 
-Same 64 GB Mac (reference machine: Apple M5 Pro, 20-core GPU), batch size 1.
+Same 64 GB Mac (reference machine: Apple M5 Pro, 20-core GPU, 60 GiB unified GPU budget), batch size 1.
+
+### DeepSeek-V4.1-Flash-1214 (Unsloth `UD-IQ1_S`, 233.0 GB — current default)
+
+6.61 GB active dense weights (`Q6_K`/`Q5_K`/`Q8_0`), 115.2 GB routed experts (`IQ1_S`/`IQ2_XXS`, **45.40 GiB** arena = 6,440 slots = **41.9%** resident), 110.6 GB `IQ4_NL` Engram, and **0-ULP bit-exact speculative decoding** (`MACSEEK_SPEC=8` enabled by default):
+
+| Workload / Metric | **MacSeek (1214 `UD-IQ1_S`)** | Notes |
+|---|---:|---|
+| Cold startup (warm shader archive) | **1.5–2.6 s** | `MTLBinaryArchive` + `warmup_verify()` |
+| Prefill, 16K prompt (4 × 4K chunks) | **499.2 tok/s** | Single-`x16` + `pchain` GPU overlap + balanced pinning |
+| Prefill chunk (4K @ 31K / 199K depth) | **473.9 / 427.3 tok/s** | Zero swap growth |
+| Decode `n=1` @ 31K (cold / warm, 256 tok) | **22.77 / 25.48 tok/s** | `96.0%` expert hit rate, `encode 0.05 ms` |
+| Decode `n=1` @ 199K (cold / warm, 256 tok) | **23.33 / 25.73 tok/s** | `96.6%` expert hit rate |
+| **Live `--spec 8`: CJK / C++ code** (256 tok) | **44.86 / 44.23 tok/s** | `95.7%` / `98.5%` draft accept (`1.81×` / `1.76×` vs `n=1`) |
+| **Live `--spec 8`: Math / Chat** (256 tok) | **33.05 / 29.49 tok/s** | `72.5%` / `77.8%` draft accept (`1.27×` / `1.18×`) |
+| **Live `--spec 8`: 199K sustained** (512 tok) | **26.94 tok/s** | `1.13×` vs cold `n=1` (`1.06×` vs warm), `512/512` bit-exact |
+| **Live `--spec 8`: Python / Prose / JSON** (256 tok) | **25.52–26.37 tok/s** | `1.02×–1.12×`, zero novel-prose regression |
+| Verify oracle ceilings (`31K K=6` / `200K K=4` / `31K K=4`) | **46.53 / 45.39 / 44.41 tok/s** | 0-ULP bit-exact, `encode 0.07 ms/step` |
+| 200K needle-in-a-haystack (`SPEC=0` vs `SPEC=8`) | **pass (0-byte diff)** | exact `MAPLE-7314-QUARTZ`, `swap_grew=false` |
 
 ### DeepSeek-V4.1-Flash-1214 (AtomicChat GSQ-RCO `IQ2_XXS-Engram-Q3_K`, 222.9 GB)
 
@@ -82,19 +100,30 @@ Full methodology and raw numbers: [docs/modules/oracle.md](docs/modules/oracle.m
 
 - **Written from scratch.** C++20, Objective-C++ and Metal Shading Language 4. No llama.cpp or ggml code in the engine;
   llama.cpp is used only as a correctness oracle and speed baseline.
-- **Expert streaming that keeps up with the GPU.** LFU slot-arena expert cache sized from free memory with size-class
-  coalescing, per-layer scan-resistant prefill pinning, 8-thread `F_NOCACHE` reads at ~13–15 GB/s, late next-layer
-  prefill prefetching, decode next-layer prediction, and a GPU-side pointer table so a whole token runs in one command buffer.
-- **Hand-written Metal kernels** for every quant across both 1214 and 1017 builds (`IQ1_S`, `IQ1_M`, `IQ2_XXS`,
-  `IQ2_XS`, `Q2_K`, `Q3_K`, `IQ4_NL`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`), including register-dequant grouped MoE GEMMs on
-  the Metal 4 tensor API, 4-byte aligned `Q5_K` matvec (~91–99% of DRAM BW), and persistent `MTLBinaryArchive` pipeline caching (~2 s cold startup).
+- **0-ULP bit-exact speculative decoding (`MACSEEK_SPEC=8`, default on).** Zero-weight multi-tier `SpecDrafter v6.2`
+  paired with bit-exact multi-token verification (`virtual-ks` F32-staged `q_mv_b`, 0-ULP `IQ1_S`/`IQ2_XXS` `dot_b`,
+  3-way GPU-indirect routed gate+up deduplication, batched verify indexer/attention, and `< 3 µs` KV/compressor/Engram
+  rollback). Reaches **44–45 tok/s** on code/CJK and **26–33 tok/s** on chat/math/long-context with 0-byte CLI diff vs `n=1`.
+- **Expert streaming that keeps up with the GPU.** Up to 60 GiB unified GPU budget (`45.40 GiB` LFU slot-arena = 41.9%
+  of experts resident with zero swap growth), Two-Phase `GU-first` 384 KiB `F_NOCACHE` I/O (~13–15 GB/s), speculative
+  LFU accounting, balanced per-layer scan-resistant prefill pinning, token-weighted prefill LFU, L0 token-ID memoization,
+  and `Q4_0` bias-corrected EMA next-layer prediction.
+- **2-CB progressive encoding & prefill overlap.** Next-token decode CB pre-encoding plus 2-CB progressive encoding for
+  verify and post-verify decode (`0.05–0.07 ms` exposed encode latency). Prefill converts `P.x`/`P.qrn` to F16 once per
+  layer and overlaps layer `l`'s tail MoE group with layer `l+1`'s attention via `MTLEvent` (`499.2 tok/s` @ 16K).
+- **Hand-written Metal kernels** for every quant across 1214 and 1017 builds (`IQ1_S`, `IQ1_M`, `IQ2_XXS`,
+  `IQ2_XS`, `Q2_K`, `Q3_K`, `IQ4_NL`, `Q4_0`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`), including exact BF16 router (`-158 MB`
+  DRAM/tok), 4-row `RawHdr`-hoisted routed-down matvec, register-dequant grouped MoE GEMMs on the Metal 4 tensor API,
+  and persistent `MTLBinaryArchive` pipeline caching (~1.5–2.5 s cold startup).
 - **Long-context attention** for DeepSeek's sparse/compressed attention: lightning indexer, top-k selection over
-  200K positions, candidate-block pruning and a pipelined two-pass sparse attention for prefill.
-- **Engram** n-gram memory (`Q3_K` 84.5 GB or `IQ4_NL` 103 GiB) fetched row by row from SSD, overlapped with layer 0
+  200K positions, candidate-block pruning (`tile_qmask` skip + GPU-indirect dispatch), and pipelined folded-softmax
+  two-pass sparse attention for prefill.
+- **Engram** n-gram memory (`IQ4_NL` 103 GiB or `Q3_K` 84.5 GB) fetched row by row from SSD, overlapped with layer 0
   in decode (`0.02 ms` exposed) and one chunk ahead in prefill.
 - **Instant follow-ups.** State snapshots let a chat turn prefill only the new tokens; a 200K context can be saved
   and reloaded bit-exactly.
-- **OpenAI-compatible server** with streaming, GPU sampling, tool calls, reasoning content, and a built-in web chat UI.
+- **OpenAI-compatible server** with streaming, greedy speculative decoding, GPU sampling, tool calls, reasoning content,
+  and a built-in web chat UI.
 - **Every optimization is switchable.** Each one sits behind a `MACSEEK_*` env var with the simple, correct path
   as a fallback.
 
@@ -111,10 +140,17 @@ Full methodology and raw numbers: [docs/modules/oracle.md](docs/modules/oracle.m
 
 ### 1. Download (recommended: DeepSeek-V4.1-Flash-1214)
 
-**DeepSeek-V4.1-Flash-1214** — AtomicChat GSQ-RCO `IQ2_XXS-Engram-Q3_K` (**222.9 GB**, 7 split files):
+**DeepSeek-V4.1-Flash-1214** — Unsloth `UD-IQ1_S` (**233.0 GB**, 5 split files, primary hillclimbed target):
 
 ```sh
 pip install -U huggingface_hub
+hf download unsloth/DeepSeek-V4.1-Flash-1214-GGUF \
+  --include "UD-IQ1_S/*.gguf"
+```
+
+Or **DeepSeek-V4.1-Flash-1214** — AtomicChat GSQ-RCO `IQ2_XXS-Engram-Q3_K` (**222.9 GB**, 7 split files):
+
+```sh
 hf download AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF \
   --include "IQ2_XXS-Engram-Q3_K/*.gguf"
 ```
@@ -127,7 +163,7 @@ hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF \
   --revision 8a6ec9cf118e785a362ea94ee123c61c70553be6
 ```
 
-> **Note:** Downloads resume automatically if interrupted. You only need the main split `.gguf` files (`00001-of-00007` … `00007-of-00007` for 1214, or `00001-of-00005` … `00005-of-00005` for 1017). The optional `mmproj` (vision) and `DSpark` (draft) files are not needed and are ignored by MacSeek. Keep all split files on your **internal SSD** — MacSeek streams experts straight from disk at ~13–15 GB/s, so external drives will bottleneck decode and prefill.
+> **Note:** Downloads resume automatically if interrupted. You only need the main split `.gguf` files (`00001-of-00005` … `00005-of-00005` for Unsloth 1214/1017, or `00001-of-00007` … `00007-of-00007` for AtomicChat 1214). The optional `mmproj` (vision) and `DSpark` (draft) files are not needed and are ignored by MacSeek. Keep all split files on your **internal SSD** — MacSeek streams experts straight from disk at ~13–15 GB/s, so external drives will bottleneck decode and prefill.
 
 ### 2. Where MacSeek looks (and how to use an existing download)
 
@@ -135,10 +171,10 @@ You do **not** need to copy or re-download files if you already fetched them wit
 
 | Priority | Source | What to set / where it lives |
 |---:|---|---|
-| 1 | `MACSEEK_MODEL` | Full path to split 1 (e.g. `.../DeepSeek-...-00001-of-00007.gguf`) |
+| 1 | `MACSEEK_MODEL` | Full path to split 1 (e.g. `.../DeepSeek-...-00001-of-00005.gguf`) |
 | 2 | `MACSEEK_MODEL_DIR` | Folder containing all split `.gguf` files (auto-finds `*-00001-of-*.gguf`) |
 | 3 | Hugging Face hub cache | `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub` |
-| 4 | oMLX models folder | `~/.omlx/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/<quant>/` |
+| 4 | oMLX models folder | `~/.omlx/models/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/<quant>/` or `~/.omlx/models/AtomicChat/...` |
 
 **If you downloaded the files into a custom folder** (for example with `hf download --local-dir ~/models/flash-1214` or via a browser/download manager):
 
@@ -195,11 +231,14 @@ for usage). Only one process should load the model at a time; the tools take a l
 
 ## How it works
 
-Per decode token, ~5.9 GB of dense weights (attention, shared expert, router, output head) stay resident on the GPU.
-Each of the 40 layers routes to 6 of 384 experts; the router result is handed to the CPU once per layer, cache hits
-cost nothing, and misses are read from SSD in parallel while the GPU runs the shared expert. A predictor uses the
-next layers' routers on the current hidden state to prefetch likely experts early. Prefill runs 4K-token chunks: all
-experts a chunk touches are streamed through a ring while grouped GEMMs run on whatever is already resident.
+Per decode token, ~6.15 GiB of dense weights (attention, shared expert, exact BF16 router, output head) stay resident on
+the GPU alongside a **45.40 GiB** expert arena (41.9% of all experts). Each of the 40 layers routes to 6 of 384 experts;
+the router result is handed to the CPU once per layer while the GPU runs the shared expert, cache hits cost nothing, and
+misses stream from SSD in Two-Phase `GU-first` chunks so routed gate+up starts before down finishes reading. A `Q4_0`
+bias-corrected EMA predictor prefetches likely next-layer experts early, while `SpecDrafter v6.2` proposes up to 7 draft
+tokens (`MACSEEK_SPEC=8`) verified in a single 0-ULP bit-exact multi-token pass using 2-CB progressive encoding. Prefill
+runs 4K-token chunks with single-`x16` input conversion, `pchain` GPU overlap between MoE tails and next-layer attention,
+and balanced per-layer LFU pinning.
 
 | Doc | Covers |
 |---|---|
@@ -212,7 +251,7 @@ experts a chunk touches are streamed through a ring while grouped GEMMs run on w
 | [docs/modules/dec_gpu.md](docs/modules/dec_gpu.md), [dec_sync.md](docs/modules/dec_sync.md) | Decode kernel fusion and CPU/GPU handshake |
 | [docs/modules/tok.md](docs/modules/tok.md) | Tokenizer, chat template, HTTP server |
 | [docs/modules/oracle.md](docs/modules/oracle.md) | Correctness oracle, quality gate, llama.cpp baseline |
-| [docs/speculative.md](docs/speculative.md) | Why speculative decoding does not pay off here (measured) |
+| [docs/speculative.md](docs/speculative.md) | 0-ULP bit-exact speculative decoding (`SpecDrafter v6.2` + multi-token verification) |
 
 ## Repository layout
 

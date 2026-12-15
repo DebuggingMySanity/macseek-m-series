@@ -1,44 +1,80 @@
-# Integration design — decode / prefill schedule
+# Integration design — decode, verify, and prefill schedules
 
-## Decode token schedule (batch 1)
+## Decode token schedule (batch 1 — `Model::decode`)
 
-Routing is data-dependent and misses must be read from SSD by the CPU, so each layer has exactly one
-GPU->CPU handoff (the router result). Everything else stays on the GPU in long command buffers.
+Routing is data-dependent and misses must be read from SSD by the CPU, so each layer has one GPU→CPU→GPU handshake
+(`rdy` / `go` / `go_dn`). Everything stays on the GPU in a single pre-encoded command buffer (or a 2-CB progressive pair
+when `!can_use_pre`).
 
 ```
-CB_0:  embed row (CPU pread of token_embd row -> GPU dequant) ; engram rows were fetched by CPU before CB_0
-       layer 0: hc_mixes(attn) ; hc_pre+norm ; attention ; hc_post ; hc_mixes(ffn) ; hc_pre+norm ;
-                shared expert (no routing needed) ; router -> ids/weights in shared memory ; SIGNAL(L0)
-       (speculative) router of layer 1 applied to the same normed x -> predicted ids -> SIGNAL(pred L1)
-CPU:   spin on shared flag for L0 (no waitUntilCompleted) ; experts.ensure(0, ids) (hits = free; misses = parallel
-       F_NOCACHE preads) ; experts.prefetch(1, predicted ids)
-CB_1:  wait for slot fences ; moe_decode(layer 0, slots) ; hc_post ; layer 1 ... router ; SIGNAL(L1)
-...    40 handoffs per token
-CB_40: output head (Q6_K matvec) ; argmax / sampling on GPU ; token id to shared memory
+CB (pre-encoded during prior token's ~2.1 ms head tail, or 2-CB progressive: CB1=embed+L0..L1, CB2=L2..L39+head):
+  embed row (CPU pread -> GPU dequant) ; engram rows fetched async on CPU while embed + L0 execute (eng_ev)
+  layer l (0..39):
+    hc_attn (+ engram at L1/L14) ; projections (q_a, kv, c_kv/c_gate, idx_proj) ;
+    q_a_norm + kv_window + compress ; q_b (+ idx_qb) ; indexer + sparse_attn (fused last-TG combine) ;
+    o_a -> o_b ; hc_ffn ;
+    exact BF16 router -> rids/rw + Q4_0 pred_w (next-layer prediction) ;
+    updateFence -> SIGNAL(rdy, l) -> waitFence ;
+    [GPU gap work: shared expert gate/up + down (MACSEEK_DEC_SYNC=shared)] ;
+    updateFence -> WAIT(go, l) -> waitFence ;
+    routed gate+up (GPU pointer table P.tbl[l]) ;
+    updateFence -> WAIT(go_dn, l) -> waitFence ;   // Two-Phase I/O: GU starts while SSD finishes down!
+    routed down
+  head: hc_out + output head (Q6_K) + GPU argmax / Gumbel / top-k
+CPU (per layer l):
+  spin on rdy(l) ; ensure(l, rids) -> write P.tbl[l] ;
+  all-hit:  signal go + go_dn immediately -> cancel stale prefetches -> update bias EMA -> prefetch(l+1)
+  miss:     cancel stale prefetches -> wait_gu() -> signal go -> [update bias + prefetch(l+1) while GPU runs GU]
+            -> wait() -> signal go_dn
 ```
 
-- Cost of a handoff: commit + CPU spin + encode next CB ~ 20-60 us -> 40 x ~= 1-2.5 ms/token. Measure (`decode-prof`).
-- Shared expert of layer L runs BEFORE the router handoff, so the GPU has work while the CPU checks the cache.
-- Only routed experts wait on the CPU. On a full hit the handoff is the only overhead.
-- Prefetch predictor: next layer's router on the current layer's normed FFN input (hidden state changes slowly
-  through the residual stream). Measure accuracy (hit@6) before relying on it; switchable.
+- **Next-token pre-encoding (`MACSEEK_DEC_PRE_ENCODE=1`):** Token `t+1`'s body (`embed + L0..L39`) is recorded on the
+  CPU during token `t`'s ~2.1 ms `L39 RoutedDown + head` GPU tail (`encode_ms ~0.01 ms`).
+- **2-CB progressive decode (`MACSEEK_DEC_2CB=1`):** When `P.pre` is empty (after prefill or `verify_step`), `CB1`
+  encodes `embed + L0..L1` (`~0.05 ms`) and commits immediately while `CB2` (`L2..L39 + head`) encodes in parallel with
+  GPU executing `L0 RoutedDown + 2× engram_kv + L1` (`-0.51 ms/tok`).
+- **Two-Phase I/O (`MACSEEK_DEC_TWOPHASE=1`):** Experts load `gate+up` chunks before `down` chunks (384 KiB chunks,
+  8 threads, `cv_.notify_all()` on multi-chunk batches). `go` releases routed gate+up as soon as `wait_gu()` completes,
+  overlapping `down` SSD reads and CPU `prefetch_predicted` with GPU gate+up.
+- **L0 token-ID memo + `Q4_0` bias-corrected EMA predictor:** Layer 0 prefetches from `P.l0_tab[tok]`; layers `1..39`
+  run quantized `Q4_0` `P.pred_w[l+1]` (`-39.3 MB` RAM vs `Q8_0`) adjusted by per-layer/expert EMA of `(actual − predicted)`.
 
-## Prefill chunk schedule (n tokens, n = 512..8192)
+## Multi-token speculative verify schedule (`Model::verify_step`, `n = 2..8`)
 
-Per layer: attention for the whole chunk (matmul kernels), router for all n tokens -> CPU builds per-expert
-token lists -> experts used by the chunk are streamed: cached ones run immediately, misses are streamed by the
-bulk-stream ring (triple buffered) while the GPU runs grouped GEMMs on what is resident. Engram rows for the
-whole prompt are fetched up front (prompt ids known) in parallel with layer 0.
+Used by default (`MACSEEK_SPEC=8`) for greedy generation via `SpecDrafter v6.2` (see [speculative.md](speculative.md)):
+- **2-CB progressive encoding (`MACSEEK_VERIFY_2CB=1`):** `CB1` encodes `embed + L0..L1` (`0.07 ms`) and commits; `CB2`
+  (`L2..L39 + head`) encodes during `L0 RoutedDown + 2× engram_kv + L1`.
+- **0-ULP bit-exact kernels:** Virtual-`ks` F32-staged `q_mv_b`, L2-co-scheduled `arch_hc_step_n`, exact BF16
+  `arch_router_fused_bf16_n`, batched verify indexer/sparse attention, 3-way GPU-indirect routed gate+up (`u1+u2_r2+uM3+`),
+  4-row `RawHdr` hoisted `q_moe_down_t_r_b`.
+- **Two-Phase I/O + speculative LFU:** Only token 0 (`n_firm`) bumps LFU during `ensure()`; accepted drafts (`1..keep-1`)
+  commit LFU accesses post-verify (`commit_access`). Confidence-gated `d=1/d=2` prefetch (`draft_reach >= 0.50`) runs
+  after `vgo` in parallel with GPU `RoutedGu`.
+- **Rollback (`< 3 µs`):** Commits `keep` staged KV rows, restores compressor partials (`V.cst_bak`) + replays `keep`
+  prefix, and rewinds `EngramHasher`.
 
-Big chunks amortize expert streaming (each chunk touches ~all 384 experts per layer): measure tok/s vs chunk
-size; at 200K depth the indexer prefill (quadratic part) scales with depth, so time chunk = attention-side +
-expert-side, and overlap them where independent.
+## Prefill chunk schedule (`n` tokens, default `MACSEEK_CHUNK=4096`)
+
+Per layer:
+1. **Single-`x16` attention projections (`MACSEEK_PF_X16=1`):** Converts `P.x` (40 MB) once and `P.qrn` (10 MB) once into
+   dead `P.aout` scratch instead of 2–5× via `mm_scratch`, then dispatches `encode_matmul_h` directly (`main_gpu -86 ms/chunk`).
+2. **Attention + router:** Folded-softmax two-pass sparse attention (`attn_sparse_pf2.metal`) + register-epilogue indexer.
+3. **Grouped MoE + `pchain` GPU overlap (`MACSEEK_PF_OVERLAP=1`):** Experts run in groups (`moe_group`) chained via
+   `MTLEvent pchain`; the final group (`prev_moe_tail`) stays in flight on GPU while CPU encodes and commits layer
+   `l+1`'s attention CB waiting on `pchain` (`16K prefill 499.2 tok/s`, `4K @ 31K 473.9 tok/s`).
+4. **Scan-resistant residency:** Token-weighted prefill LFU (`MACSEEK_PF_WEIGHTED_LFU=1`) + balanced per-layer pinning
+   (`pin_layer_resident`, `MACSEEK_PF_PIN_BALANCED=1`) pins hot resident experts per layer before `prefetch(l+1)` runs.
+5. **Engram lookahead (`MACSEEK_ENGRAM_AHEAD=1`):** Fetches chunk `i+1`'s Engram rows asynchronously while chunk `i` computes.
 
 ## State snapshot
 
-`snapshot save` after prefilling the 200K corpus: window rings, compressed KV + index keys for source layers,
-compressor partial groups, engram token history, position, last hc stream is NOT needed (per-token). Must be
-bit-exact on reload; quick loop = load snapshot -> decode 128 -> 2048-token chunk at depth -> quality proxy.
+`save_state` / `load_state` persist window rings, compressed KV + index keys for source layers, compressor partial
+groups, engram token history, and `pos_` (bit-exact on reload). `snapshot()` / `restore()` provide in-memory rollback
+for `bench --verify-exact` and `--spec` runs.
 
-## Memory at runtime
-dense ~6.5 GB + state ~1 GB + scratch ~2 GB + expert arena (sized from free RAM with >= 8 GB headroom).
+## Memory at runtime (64 GiB M5 Pro)
+
+- Unified GPU budget: `MACSEEK_GPU_BUDGET_GB=60.0` (with `iogpu.wired_limit_mb=62259`).
+- Resident dense weights ~6.15 GiB (`mlock`-wired) + attention state ~0.77 GiB @ 200K + aliased prefill scratch
+  (`P.pf_ws`, 1 GiB) + verify scratch (~8.5 MB) + expert arena **`45.40 GiB`** (`MACSEEK_ARENA_CAP_GB=45.5`, 6,440 slots =
+  41.9% of all experts). Peak footprint ~56.4 GiB with `swap_grew=false`.

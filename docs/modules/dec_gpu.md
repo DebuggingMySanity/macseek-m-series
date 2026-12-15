@@ -95,6 +95,17 @@ The module now uses the fence pair for every mode (no cost).
 - normqb (above); hc row splits 3 (+0.3-0.5 ms) and 2 (noise).
 - MoE decode launch shapes: no better shape than the defaults (gu nr 1/2/4 x rsg 2/4/8, down nr 2/4 x rsg 1/2/4/8).
 
+## Current engine defaults (post-hillclimb)
+
+- **`MACSEEK_DEC_REORDER=1`**, **`MACSEEK_DEC_COMBINE=1`**, and **`MACSEEK_DEC_HC_SPLIT=2`** are enabled individually
+  by default (measured bit-identical wins); `MACSEEK_DEC_SGU_ROUTER=0` and `MACSEEK_DEC_ENGRAM_BG=0` remain off because
+  `DEC_FUSE=1` hurt end-to-end throughput by delaying `rdy` and disabling `dec_engram_overlap`.
+- **`MACSEEK_DEC_PRE_ENCODE=1`** pre-encodes token `t+1` during token `t`'s ~2.1 ms head tail (`encode_ms ~0.01 ms`),
+  and **`MACSEEK_DEC_2CB=1`** uses 2-CB progressive encoding (`CB1 = embed + L0..L1`, `CB2 = L2..L39 + head`) whenever
+  `P.pre` is empty (after prefill or `verify_step`, cutting `encode_ms` from `0.69` to `0.05 ms` / `-0.51 ms/tok`).
+- **`MACSEEK_ROUTER_BF16=1`** halves router DRAM reads (0-ULP exact), and **`MACSEEK_PRED_Q4=1`** quantizes `P.pred_w`
+  to `Q4_0` (`-39.3 MB` RAM, `-0.13 ms/tok`, 100% output-invariant).
+
 ## Where the remaining time is (next steps, outside dispatch overhead)
 
 1. Routed IQ1_S/IQ2_XXS MoE (+2.7 ms over the floor): ALU-bound decode; a faster block decoder changes per-lane

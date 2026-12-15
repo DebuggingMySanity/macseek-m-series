@@ -50,10 +50,14 @@ Layer roles are hard-coded helpers (`ratio_of`, `kv_source_of`, `index_source_of
 The fp8 sim of the attention output before `wo_a` (model.py 787) is **not** applied here; use
 `A::encode_quant_sim(e, out, n*64*512, 0)` (bit-exact `act_quant` block 32 ue8m0) if the integration wants it.
 
-Building blocks (also exposed): `encode_kv_window`, `encode_compress`, `encode_index_decode`,
-`encode_index_prefill`, `encode_sparse`, `encode_window_commit`, `encode_quant_sim(mode 0 fp8 / 1 fp4-ue8m0-32 /
-2 fp4-e4m3-16)`, `make_rope_table`, `persistent_state(st, pos)` (buffers + byte counts to snapshot for
-save/load; restoring those bytes restores the state bit-exactly), `reset`.
+Building blocks (also exposed): `encode_kv_window`, `encode_kv_window_to` (stages speculative verify KV without
+mutating the ring before acceptance), `encode_compress`, `encode_index_decode`, `encode_index_verify` (batched
+multi-token verify indexer: `attn_idx_score_dec2_n` + 2D batched `attn_topk_compact`/`attn_topk_final` on full-scan
+layers L2/8/14/20; `attn_dec_cand_union_n` + `tile_qmask` skip + GPU-indirect `attn_idx_score_dec2_list_n` /
+`attn_topk_compact_u` / `attn_topk_final_u` on candidate-list layers L24/28/32/36), `encode_index_prefill`,
+`encode_sparse`, `encode_sparse_verify` (concurrent batched sparse decode reading staged KV), `encode_window_commit`,
+`encode_quant_sim(mode 0 fp8 / 1 fp4-ue8m0-32 / 2 fp4-e4m3-16)`, `make_rope_table`, `persistent_state(st, pos)` (buffers
++ byte counts to snapshot for save/load; restoring those bytes restores the state bit-exactly), `reset`.
 
 Options / env switches (every optimization can be turned off; the slow path is the tested fallback):
 

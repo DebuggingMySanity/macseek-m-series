@@ -1,15 +1,96 @@
-# Speculative decoding with the dspark draft: measured, not built (2026-10-31)
+# 0-ULP Bit-Exact Speculative Decoding (`MACSEEK_SPEC=8`)
 
-Measurements:
-- Draft acceptance (stock llama.cpp `--spec-type draft-dspark`, n_max 4, greedy, short prompts): 0.39
-  (85/220), mean accepted length 2.5 tokens per verify pass (logs/spec/accept_n4.out).
-- Expert union per layer over k consecutive decode tokens at 200K (real routing, logs/dbg/u.bin):
-  k=1 6.0, 2 10.3, 3 14.0, 4 17.4, 5 20.5 -> a 4-token verify reads ~2.9x the routed-expert bytes of one token and
-  causes ~2.9x the SSD misses.
-- Current decode at 200K: ~56 ms/token = ~37 ms GPU + ~16 ms SSD stall (hit rate ~92% with a 33 GB arena).
+MacSeek ships a built-in, zero-weight speculative decoding engine enabled by default (`MACSEEK_SPEC=8`) for greedy
+generation in `macseek gen`, `macseek serve`, and `macseek bench --spec 8`. Every verified token is **0-ULP bit-exact**
+with single-token `Model::decode()` across all context lengths (verified to 256/256 and 512/512 exact hashes and 0-byte
+CLI diff vs `MACSEEK_SPEC=0`).
 
-Cost model for one verify pass (anchor + 3 drafts): GPU ~37 + 11 (extra expert bytes) + 3 (attention x4) ms,
-SSD stall ~2.9 x 16 = ~46 ms, draft ~10 ms -> ~107 ms for ~2.3 accepted tokens = ~46 ms/token (1.2x). Keeping the
-7.6 GB draft resident shrinks the expert arena by ~23% -> more misses -> ~1.1x. Not worth the complexity now; the SSD
-miss term dominates. Revisit if the arena grows (more RAM) or misses get hidden better.
-`macseek bench --verify K` measures the cost of K-token passes through the multi-token path.
+## Architecture
+
+### 1. Zero-Weight Multi-Tier Drafter (`src/model/spec_drafter.hpp` — `SpecDrafter v6.2`)
+
+No external draft weights are loaded, preserving 100% of the **45.40 GiB** expert arena (6,440 slots = 41.9% residency).
+The drafter operates purely on the token history and model logit margins (`last_margin_`), selecting an adaptive verify
+width `K ∈ {1, 2, 4, 6, 8}` by comparing cumulative reach probability against calibrated verify costs `C[K]`:
+
+| Tier | Mechanism | Where it wins |
+|---|---|---|
+| `S4+` / `S3` | Suffix match (≥4 tokens / 3 tokens) over prompt + generated output | Code edits, CJK, math derivations, long-context quoting |
+| `Rs` | Resync cursor into history after a mismatch (re-locks within ~8 tokens) | Repeated JSON/YAML schemas, near-copy spans |
+| `By` | Byte/character-level suffix continuation | Subword & identifier boundaries |
+| `Tri` / `Bi` | Margin-tagged trigram / bigram table (tracks forced vs contextual entries) | Recurring domain phrases, boilerplate |
+| `Ra` | IDF rare-token PPM predictor | Rare domain terms & symbols |
+| `In` | Tier 7b mid-word identifier completion + Tier 8 structural line-indentation carry-over (`cur_indent_` with dedent guard) | Python/C++ identifiers and indentation (`In 15/23` on Python, `13/14` at 200K) |
+
+Online per-position `tier_of[8]` calibration continuously updates acceptance probabilities so novel prose falls back to
+`K=1` cleanly with zero regression.
+
+### 2. 0-ULP Bit-Exact Multi-Token Verification (`Model::verify_step`)
+
+To guarantee bitwise-identical greedy outputs to `n=1` decode under Metal fast-math, every multi-token kernel preserves
+the exact per-(row, token) accumulation order of `n=1`:
+
+- **Dense matvecs (`q_mv_b`):** Virtual-`ks` F32 threadgroup-staged `x` (runs all `ks` K-splits inside one simdgroup
+  with zero barriers, matching `q_mv`'s exact `ks` reduction order; `QB_Q5K` uses `half4` unpack).
+- **Routed MoE gate+up (`q_moe_gu_t_r_{u1,u2,uM}`):** 0-ULP bit-exact `IQ1_S` / `IQ2_XXS` `dot_b` with **3-way
+  GPU-indirect deduplication** (`u1` single-use, `u2_r2` 2-use with `#pragma clang loop unroll(disable)` + single-`Block`
+  unpack, `uM3+` 3+-use). Deduplicated experts are read and decoded once across tokens (`0/20480` bit-exact in `test_quant_moe`).
+- **Routed MoE down (`q_moe_down_t_r_b`):** 4-row `RawHdr` hoisting (`QB_IQ1S_T` / `QB_IQ2XXS_T`, 0 B TG mem), preserving
+  exact per-token expert-slot accumulation order.
+- **Hyper-connections & router:** L2-co-scheduled `arch_hc_step_n` across all `n` tokens on the same chunk; exact BF16
+  fused router (`arch_router_fused_bf16_n`) with unrolled `acc[8]`.
+- **Indexer & sparse attention:** Concurrent batched verify (`attn_idx_score_dec2_n` + 2D batched `compact`/`final` on
+  full-scan layers L2/8/14/20; `tile_qmask` skip + GPU-indirect `attn_idx_score_dec2_list_n` / `attn_topk_compact_u` on
+  candidate-list layers L24/28/32/36; concurrent `encode_sparse_verify` using staged KV).
+- **2-CB progressive encoding (`MACSEEK_VERIFY_2CB=1`):** `CB1` encodes `embed + L0..L1` in `0.07 ms` and commits
+  immediately; `CB2` (`L2..L39 + head`) encodes on CPU while GPU executes `L0 RoutedDown + 2× engram_kv + L1`.
+- **Two-Phase I/O & speculative LFU hygiene:**
+  - `ensure(l, uniq_ids, n_uniq, n_firm)`: only token 0 (`n_firm`) bumps LFU during verify; accepted draft tokens
+    (`1..keep-1`) commit LFU accesses post-verify (`commit_access`), while rejected drafts stay cold.
+  - Two-phase `GU-first` 384 KiB reads (`vgo` releases `RoutedGu` while SSD finishes `RoutedDown`; `vgo_dn` releases `RoutedDown`).
+  - Confidence-gated `Q4_0` next-layer prefetch (`draft_reach >= 0.50`, `d=1` + `d=2` with bias EMA) runs after `vgo` in
+    parallel with GPU `RoutedGu`.
+- **Fast rollback (`< 3 µs`):** Commits only `keep` KV window rows from `V.kv_stage`, restores the 4 compressor partial
+  states (`V.cst_bak`, ≤32 KiB) and replays the `keep` prefix, and rewinds `EngramHasher` to `hs_bak + keep`.
+
+## Verified Results (DeepSeek-V4.1-Flash-1214 Unsloth `UD-IQ1_S`, M5 Pro 64 GiB, `89c2cf6`)
+
+All runs `swap_grew=false`, 100% bit-exact vs `n=1`:
+
+| Workload | `n=1` Base (cold / warm) | **Live `--spec 8`** | Speedup (vs base / warm) | Draft Accept | Exactness |
+|---|---:|---:|---:|---:|---|
+| CJK (256 tok) | `24.78` / `26.06 tok/s` | **`44.86 tok/s`** | `1.81×` / `1.72×` | `95.7%` (201/210) | `256/256` (`c419ca301cc280d2`) |
+| C++ code (256 tok) | `25.11` / `26.21 tok/s` | **`44.23 tok/s`** | `1.76×` / `1.69×` | `98.5%` (191/194) | `256/256` (`17fa877fa832044b`) |
+| Math (256 tok) | `26.01` / `26.89 tok/s` | **`33.05 tok/s`** | `1.27×` / `1.23×` | `72.5%` (124/171) | `256/256` (`8b033158ad25c922`) |
+| Chat (256 tok) | `24.97` / `26.27 tok/s` | **`29.49 tok/s`** | `1.18×` / `1.12×` | `77.8%` (70/90) | `256/256` (`f5fd467afa6be768`) |
+| 199K sustained (512 tok) | `23.81` / `25.42 tok/s` | **`26.94 tok/s`** | `1.13×` / `1.06×` | `59.8%` (146/244) | `512/512` (`353bee3673cdd749`) |
+| Python code (256 tok) | `25.20` / `26.21 tok/s` | **`26.37 tok/s`** | `1.05×` / `1.01×` | `51.8%` (43/83) | `256/256` (`04c22c814513c658`) |
+| Chat-think (256 tok) | `25.58` / `26.72 tok/s` | **`26.06 tok/s`** | `1.02×` / `0.98×` | `40.4%` (40/99) | `256/256` (`b5d4b2f4ece1b5fc`) |
+| En prose (256 tok) | `25.04` / `26.47 tok/s` | **`25.85 tok/s`** | `1.03×` / `0.98×` | `0.0%` (0/8, skips) | `256/256` (`7ae61c36b8ac041d`) |
+| 199K prose (256 tok) | `23.33` / `25.73 tok/s` | **`25.71 tok/s`** | `1.10×` / `1.00×` | `50.0%` (36/72) | `256/256` (`f6bbc545b815ec15`) |
+| JSON (256 tok) | `23.38` / `25.88 tok/s` | **`25.63 tok/s`** | `1.10×` / `0.99×` | `48.1%` (38/79) | `256/256` (`4759e77c0bc9cde9`) |
+| 31K prose (256 tok) | `22.77` / `25.48 tok/s` | **`25.52 tok/s`** | `1.12×` / `1.00×` | `53.4%` (47/88) | `256/256` (`6b52575c46fe0dc4`) |
+
+**Verify oracle ceilings (`macseek bench --verify-exact K`):**
+- `31K K=4` ORACLE: **`44.41 tok/s`** (`90.07 ms/step`, `gpu_wait 70.07 ms`, `encode 0.07 ms`)
+- `31K K=6` ORACLE: **`46.53 tok/s`** (`127.96 ms/step`, `gpu_wait 98.35 ms`, `encode 0.07 ms`)
+- `200K K=4` ORACLE: **`45.39 tok/s`** (`88.12 ms/step`, `gpu_wait 73.10 ms`, `encode 0.07 ms`)
+
+## Controls
+
+- `MACSEEK_SPEC=8` (default; set `0` or pass `--spec 0` to disable speculative decoding)
+- `MACSEEK_VERIFY_2CB=1` (2-CB progressive verify encoding)
+- `MACSEEK_VERIFY_TWOPHASE=1` (Two-Phase `GU-first` verify I/O)
+- `MACSEEK_VERIFY_LATE_PF=1` (overlap `prefetch_next_n` with GPU `RoutedGu`)
+- `MACSEEK_VERIFY_PF_REACH=0.50`, `MACSEEK_VERIFY_PF_MAX_ISSUE=2`, `MACSEEK_VERIFY_PRED_D2=1`
+- `macseek bench --spec 8 --warm-ctrl 1` (live drafter benchmark with warm `n=1` control)
+- `macseek bench --verify-exact K` (oracle + forced-rollback bit-exactness verification)
+
+---
+
+### Historical Note: DSpark External Draft (2026-10-31)
+
+An earlier evaluation of the external 7.6 GB `dspark` draft model (`--spec-type draft-dspark`, `n_max=4`) showed only
+39% acceptance on short prompts while shrinking the expert arena by ~23% and adding ~10 ms draft overhead (~1.1× net).
+That result motivated the zero-weight `SpecDrafter` + 0-ULP verify architecture above, which keeps the full 45.40 GiB
+expert arena intact.

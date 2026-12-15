@@ -10,8 +10,8 @@ Branch `mod/quant`. Files:
 | `src/kernels/quant_common.h` | constant tables, unaligned-safe loads, `QMvArgs` |
 | `src/kernels/quant_blocks.h` | per-type block decoders `QB_*` (one static interface, all kernels are templates over it) |
 | `src/kernels/quant_tile.h` | tensor-API includes + `q_tile_deq` (dequantize a TN x 128 weight tile to half in threadgroup memory) |
-| `src/kernels/quant_mv.metal` | `q_mv_*` decode matvec, `q_mvn_*` small-n matvec |
-| `src/kernels/quant_moe.metal` | `q_moe_gu_*`, `q_moe_down_*` fused MoE decode |
+| `src/kernels/quant_mv.metal` | `q_mv_*` decode matvec, `q_mvn_*` small-n matvec, `q_mv_b_*` 0-ULP virtual-`ks` F32-staged verify matvec |
+| `src/kernels/quant_moe.metal` | `q_moe_gu_*`, `q_moe_down_*` fused MoE decode (with 4-row `RawHdr` hoisting); `q_moe_gu_t_r_{u1,u2,uM}_*` 3-way indirect verify gate+up, `q_moe_down_t_r_b_*` verify down, `q_moe_{gu,down}_s_b_*` shared verify |
 | `src/kernels/quant_mm.metal` | `q_mm_*` prefill matmul (fused dequant tiles), `q_mm_{f16,bf16,f32}_64x128` dense, `q_deq_f16_*`, `q_f32_to_f16`, `q_gemm_f16_*` peak probe |
 | `src/kernels/quant_moe_prefill.metal` | `q_moe_gather`, `q_moe_rgu_*` / `q_moe_rdown_*` (register-dequant grouped GEMM, default), `q_moe_dgu` (dense shared expert), `q_moe_mm_gu_*` / `q_moe_mm_down_*` (previous threadgroup-tile path), `q_moe_reduce` |
 | `src/kernels/quant_bench.metal` | `q_bw_*` bandwidth probes |
@@ -32,8 +32,10 @@ activation buffers 16-byte aligned. `cols` must be a multiple of the block size 
 ```cpp
 // decode n=1, F32 math. groups>1: block-diagonal (attn_output_a: groups=8, cols=4096, rows=8192, x has 32768)
 void encode_matvec(Enc&, QType, W, rows, cols, x, y, bool accumulate=false, int groups=1, MvCfg cfg={});
-// n = 1..16 columns X[n x cols(*groups)] -> Y[n x rows]; x staged as half; n >= 8 (groups==1) -> tensor-API tiles
+// n = 1..16 columns X[n x cols(*groups)] -> Y[n x rows]; x staged as half (PSO-cached; includes Q4_0 for P.pred_w); n >= 8 (groups==1) -> tensor-API tiles
 void encode_matvec_n(Enc&, QType, W, rows, cols, X, Y, int n, bool accumulate=false, int groups=1);
+// n = 1..8 bit-exact verify matvec: virtual-ks F32 TG-staged x matching encode_matvec's exact reduction order
+void encode_matvec_exact_n(Enc&, QType, W, rows, cols, X, Y, int n, bool accumulate=false, int groups=1);
 // prefill: Y[n x rows] (+)= X[n x cols] . W^T. Converts X to half in a module-owned scratch (barrier before+after)
 void encode_matmul(Enc&, QType, W, rows, cols, X, Y, int n, bool accumulate=false);
 void encode_f32_to_f16(Enc&, X, X16, size_t count);              // convert once ...
@@ -53,10 +55,20 @@ down IQ1_S, IQ1_M, IQ2_XXS, or IQ2_XS (any combination), shared Q5_K, Q6_K, or Q
 kernels). Q2_K / Q3_K / IQ4_NL: CPU reference + GPU engram row dequant (`arch_engram.metal`); MXFP4: CPU reference only
 (dspark draft).
 
-### 1214 tuning notes (`Q5_K`, `IQ1_M`, `IQ2_XS`)
+### 1214 & Speculative Verify Tuning Notes (`Q5_K`, `Q4_0`, `IQ1_S`, `IQ2_XXS`, `IQ1_M`, `IQ2_XS`)
 - `QB_Q5K` uses 4-byte aligned `uint`/`half2` loads (176 B block is 16 B-aligned), precomputed `x`-sums in `load_x()`,
-  streaming register reuse, and occupancy-tuned `auto_cfg` (`nr=1..2`): on M5 Pro, `attn_q_b` hits 91.3% BW (104.8 us),
-  `output head` 97.7% BW (1.54 ms), `engram_kv` 98.9% BW (363 us).
+  `half4 q[4]` unpacked block storage (saves 8 GPRs/block), streaming register reuse, and occupancy-tuned `auto_cfg`
+  (`nr=1..2`): on M5 Pro, `attn_q_b` hits 91.3% BW (104.8 us), `output head` 97.7% BW (1.54 ms), `engram_kv` 98.9% BW (363 us).
+- **Bit-exact multi-token verify (`q_mv_b`, `q_moe_*_b`):**
+  - `q_mv_b` runs virtual-`ks` (all K-splits inside one simdgroup, zero barriers) over F32 TG-staged `x`, matching `q_mv`
+    at 0-ULP across `Q6_K`, `Q5_K`, `Q8_0`, `BF16`, `F16`, `F32` (`NR=2` for `nt<=4, rows>1024, t!=Q5_K`, `NR=1` otherwise).
+  - `QB_IQ1S_T` / `QB_IQ2XXS_T` provide 0-ULP `dot_b` (`0/20480` exact in `test_quant_moe`) and 4-row `RawHdr` hoisting
+    in `q_moe_down_t_r[_b]` (`-0.39 to -0.45 ms` K=4 `gpu_wait`, 0 B TG mem).
+  - `encode_moe_verify_routed` dispatches 3-way GPU-indirect gate+up (`u1_r2` single-use, `u2_r2` 2-use with
+    `#pragma clang loop unroll(disable)` + single-`Block` unpack, `uM_r1` 3+-use) with Two-Phase `phase=1/2` split for
+    overlapped `GU-first` SSD loading.
+- **`Q4_0` predictor matvec:** `P.pred_w` quantizes next-layer router weights to `Q4_0` (`MACSEEK_PRED_Q4=1`, default),
+  halving predictor DRAM traffic and freeing 39.3 MB RAM with 0% impact on model outputs; `q_mvn` PSOs are cached statically.
 - `IQ1_M` uses aligned 32-bit scale-word loads and reuses `q_iq1s_gridh`; `IQ2_XS` adds `q_iq2xs_gridh` (8 KB TG copy
   in MoE prefill; constant-cache `q_iq2_signh` in decode beats ALU sign masks by ~10%).
 - Pipelines persist across runs in an `MTLBinaryArchive` (`~/.cache/macseek/pipelines-*.metallib`, `MACSEEK_SHADER_CACHE=0` disables).

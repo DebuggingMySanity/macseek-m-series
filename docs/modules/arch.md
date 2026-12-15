@@ -50,12 +50,18 @@ x_out   = rmsnorm(sum_j mix_prev.pre[j] * h_new[j]) * norm_w            (eps 1e-
 - Prefill: `arch_hc_post_pre_n` (1 group per token: post + pre + norm + rstd) followed by the mixes GEMM on simdgroup
   matrices with the Sinkhorn epilogue fused in: 32-token tiles (n ≥ 32), 8-token tiles (8 ≤ n < 32), per-token rows
   kernel (n < 8). The last tile shifts back to stay in bounds.
+- Multi-token exact verify (`exact_verify = true`, `n = 2..8`): `arch_hc_step_n` co-schedules all `n` tokens on the
+  same dim chunk so the 2 MB `hc_*_fn` weights stay L2-hot across tokens (`-0.7 ms` K=4, `-1.3 ms` K=6, 0-ULP exact).
 - `encode_hc_mean(h, out, n)`: mean over the copies (dspark main_hidden).
 
 ### Router
-- `encode_router_fused(x, W=ffn_gate_inp [384][5120] F32, bias=exp_probs_b, ids, w, scratch)`: decode. The F32
-  matvec + sqrt(softplus) + top-6 of score+bias + `w = score/(sum+1e-20)*1.5` run in **one dispatch**. ids are int32
-  [6] and w is f32 [6], descending by score+bias, ties go to the lowest id. Logits are also left in `scratch.router_logits`.
+- `encode_router_fused(x, W=ffn_gate_inp [384][5120] BF16|F32, bias=exp_probs_b, ids, w, scratch, bf16)`: decode.
+  At init, `ds41.mm` verifies every F32 `ffn_gate_inp.weight` has zero low-16 bits and builds an exact BF16 copy
+  (`MACSEEK_ROUTER_BF16=1`, default), halving the 315 MB/tok router reads while remaining 0-ULP bit-exact. The matvec +
+  sqrt(softplus) + top-6 of score+bias + `w = score/(sum+1e-20)*1.5` run in **one dispatch**. Logits are also left in
+  `scratch.router_logits` for bias-EMA updates.
+- `encode_router_fused_n(x, W, bias, ids, w, n, scratch, bf16)`: bit-exact multi-token verify router
+  (`arch_router_fused_{bf16,f32}_n` with unrolled `acc[8]`, matching `encode_router_fused` at 0-ULP per token).
 - `encode_router_topk(logits [n][384], bias, ids, w, n)`: any n (verify blocks and prefill, logits from a matmul).
 - `encode_route_lists(ids, w, n, RouteLists)`: prefill grouped-GEMM tables. It is deterministic (ballot + prefix
   popcount, no atomics, so no zeroing is needed). It produces `counts[384]`, `offsets[385]`, and per sorted slot

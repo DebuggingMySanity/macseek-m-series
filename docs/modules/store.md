@@ -53,15 +53,21 @@ ms::ExpertCacheOptions o = ms::ExpertCacheOptions::from_env();
 o.arena_bytes = ms::recommend_arena_bytes(planned_other);   // see §5
 ms::ExpertCache cache(L, o);
 
-// decode, per layer, after the router: misses are read in parallel at high priority; returns at once
-ms::ExpertLease lease = cache.ensure(layer, ids, 6);
+// decode / verify, per layer, after the router: misses are read in parallel at high priority; returns at once
+// n_firm < n: ids[n_firm..n) are speculative drafts (loaded cold, no LFU bump until commit_access() post-verify)
+ms::ExpertLease lease = cache.ensure(layer, ids, n, n_firm);
+lease.wait_gu();                    // Two-Phase I/O: returns as soon as gate+up chunks finish while down streams
 lease.encode_wait(cmdbuf);          // GPU waits io_event >= lease.ticket (ticket 0 = all hits, no wait)  -- or lease.wait() on CPU
 lease.views[i].mat[k]               // ms::Buffer for gate(0)/up(1)/down(2); .gpu[k] = GPU address; .type[k]
 lease.release_after(cmdbuf);        // slot refs dropped by the command buffer's completion handler (call before commit)
 
-cache.prefetch(layer_next, predicted_ids, n);   // low priority; promoted to high if ensure() asks for it while queued
-cache.pin(layer, ids, n); cache.unpin(...);      // never evicted
-auto st = cache.stream(layer, ids, n);           // prefill bulk mode, see below
+cache.commit_access(layer, ids, n); // commit LFU counts for accepted speculative tokens post-verify
+cache.prefetch(layer_next, predicted_ids, n, max_miss);   // low priority; promoted to high if ensure() asks for it
+cache.cancel_unused_prefetches(layer);                    // drop stale queued prefetches for layer l
+cache.record_weights(layer, counts, 384);                 // token-weighted prefill LFU counts
+cache.pin_layer_resident(layer, keep_per_layer, min_cls); // balanced per-layer scan-resistant prefill pinning
+cache.pin(layer, ids, n); cache.unpin(...);               // never evicted
+auto st = cache.stream(layer, ids, n);                    // prefill bulk mode, see below
 cache.layer_stats(l) / total_stats() / stats_report() / write_routing_stats(path)
 ```
 
@@ -91,11 +97,12 @@ pinned. `ensure()` takes a ref per returned view; refs are dropped by `release()
 after 30 s with a message). Tested with a command buffer held open on an event: 80 churning misses never evict its slots,
 and they become evictable after completion.
 
-**I/O.** `IoPool`: N workers (default 8) each issue one blocking pread (queue depth = N). Two priority queues (demand,
-prefetch), FIFO across requests, so the oldest demand request finishes first. A request = the 3 matrix ranges split
-into `read_chunk` pieces (default 1 MiB). All requests built under the cache mutex are submitted after it is released,
-with one wake-up (batched submit). Options: `align` (16384 default; 1 = exact ranges), `read_chunk` (0 = one pread per
-matrix).
+**I/O & Two-Phase `GU-first` scheduling.** `IoPool`: N workers (default 8) each issue one blocking pread (queue depth = N)
+with `cv_.notify_all()` on multi-chunk demand batches to wake all workers in parallel. Two priority queues (demand,
+prefetch), FIFO across requests, with `GU-first` chunk ordering (`read_chunk` default **384 KiB**, 16 KiB aligned):
+every expert's `gate+up` chunks are queued ahead of `down` chunks, and per-slot atomics (`slot_gu_ready_` / `slot_ready_`)
+allow `lease.wait_gu()` to release GPU `RoutedGu` while the SSD finishes reading `RoutedDown`. Options: `align`
+(16384 default; 1 = exact ranges), `read_chunk` (default 384 KiB; 0 = one pread per matrix).
 
 **GPU sync.** Leases that must wait get monotonically increasing tickets. `io_event()` (MTLSharedEvent) is signaled
 with the highest ticket whose lease *and all earlier leases* are complete. So one command buffer can be encoded and
@@ -141,10 +148,11 @@ scattered. A prompt's rows can be fetched asynchronously while layer 0 runs (the
 `recommend_arena_bytes(planned_other, headroom = 8 GiB, cap)` = available - headroom - planned_other. Call it
 **before** allocating the arena. `swap_grew(before, after)` is for run hygiene.
 
-**Recommended arena (64 GB machine, nothing else big running):** 64 - 8 headroom - ~7 OS/apps/wired - 6.15 resident
-weights - 2 prefill scratch - 1 state - 0.5 engram cache - 0.2 ring/misc ≈ **38-39 GiB**. Use
-`min(recommend_arena_bytes(weights + scratch + state + engram_cache), 40 GiB)`, and check `vm.swapusage` before and
-after a run.
+**Recommended arena (64 GiB M5 Pro with `iogpu.wired_limit_mb=62259`, 60 GiB unified GPU budget):**
+`ds41.mm` defaults to `MACSEEK_GPU_BUDGET_GB=60.0`, `MACSEEK_ARENA_CAP_GB=45.5`, `MACSEEK_PLANNED_GB=2.0`, and
+`MACSEEK_HEADROOM_GB=3.0`, yielding **`45.40 GiB`** actual arena (**6,440 slots = 41.9%** of Unsloth 1214 `UD-IQ1_S`
+experts: 3,220 / 2,254 / 966 across classes 0/1/2), ~56.4 GiB peak footprint, and `swap_grew=false`. Check
+`vm.swapusage` before and after runs when tuning higher caps.
 
 ## 6. Tests (ctest; all pass)
 

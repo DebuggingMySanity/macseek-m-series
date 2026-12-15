@@ -10,6 +10,9 @@
   (alias repeat_penalty), repeat_last_n, seed, max_tokens / max_completion_tokens, stop, logit_bias, ignore_eos.
   Penalty-free greedy, temperature (Gumbel-max), and top-k/top-p/min-p (k <= 64) run on the GPU.
   Template: reasoning_effort (none|minimal|low|medium|high|xhigh|max|1-100), chat_template_kwargs.thinking_mode (thinking|chat).
+- Speculative decoding: penalty-free greedy requests (`temperature == 0`) automatically use 0-ULP bit-exact speculative
+  decoding (`MACSEEK_SPEC=8` default; pre-warmed via `warmup_verify()` at startup; pass `MACSEEK_SPEC=0` or `--spec 0`
+  to disable). Output is bit-identical to single-token decode.
 - Responses carry llama.cpp-style `timings` (prompt_n, cache_n, prompt_per_second, predicted_per_second).
 - Prefix reuse: a follow-up turn only prefills the new tokens (snapshot after the last <｜Assistant｜>).
 - One model process at a time (tools/modellock.sh); stop it with Ctrl+C before running benchmarks.
