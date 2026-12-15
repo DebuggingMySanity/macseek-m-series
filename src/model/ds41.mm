@@ -212,24 +212,36 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       }
     }
   }
-  {  // Q8_0 router copies for next-layer prediction: 2.1 MB instead of 7.9 MB per layer read each decode token
+  {  // Q4_0 (default) or Q8_0 router copies for next-layer prediction (100% output-invariant; Q4_0 halves DRAM + frees 39.3 MB RAM)
+    const bool pred_q4 = env_int("MACSEEK_PRED_Q4", 1) != 0;
     const int R = 384, C = 5120, nb = C / 32;
-    const size_t rb = (size_t)nb * 34;
+    const size_t bb = pred_q4 ? 18 : 34;
+    const size_t rb = (size_t)nb * bb;
     Buffer all = d.alloc(rb * R * cfg_.n_layers, "pred_w");
     P.pred_w.resize(cfg_.n_layers);
-  for (int l = 0; l < cfg_.n_layers; l++) {
+    for (int l = 0; l < cfg_.n_layers; l++) {
       const float* src = (const float*)P.L[l].gate_inp.b.cpu();
       uint8_t* dst = (uint8_t*)all.cpu() + (size_t)l * rb * R;
       for (int r = 0; r < R; r++)
         for (int b = 0; b < nb; b++) {
           const float* x = src + (size_t)r * C + b * 32;
           float amax = 0; for (int i = 0; i < 32; i++) amax = std::max(amax, std::fabs(x[i]));
-          float dd = amax / 127.f, id = dd > 0 ? 1.f / dd : 0.f;
-          uint8_t* blk = dst + (size_t)r * rb + (size_t)b * 34;
-          __fp16 h = (__fp16)dd; memcpy(blk, &h, 2);
-          for (int i = 0; i < 32; i++) ((int8_t*)blk)[2 + i] = (int8_t)std::lround(x[i] * id);
+          uint8_t* blk = dst + (size_t)r * rb + (size_t)b * bb;
+          if (pred_q4) {
+            float dd = amax / 7.f, id = dd > 0 ? 1.f / dd : 0.f;
+            __fp16 h = (__fp16)dd; memcpy(blk, &h, 2);
+            for (int i = 0; i < 16; i++) {
+              int q0 = std::clamp((int)std::lround(x[i] * id) + 8, 0, 15);
+              int q1 = std::clamp((int)std::lround(x[16 + i] * id) + 8, 0, 15);
+              blk[2 + i] = (uint8_t)(q0 | (q1 << 4));
+            }
+          } else {
+            float dd = amax / 127.f, id = dd > 0 ? 1.f / dd : 0.f;
+            __fp16 h = (__fp16)dd; memcpy(blk, &h, 2);
+            for (int i = 0; i < 32; i++) ((int8_t*)blk)[2 + i] = (int8_t)std::lround(x[i] * id);
+          }
         }
-      W w; w.b = all.sub((size_t)l * rb * R, rb * R); w.t = QType::Q8_0; w.rows = R; w.cols = C;
+      W w; w.b = all.sub((size_t)l * rb * R, rb * R); w.t = pred_q4 ? QType::Q4_0 : QType::Q8_0; w.rows = R; w.cols = C;
       P.pred_w[l] = w;
     }
   }

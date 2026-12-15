@@ -22,7 +22,7 @@ struct QMvArgs {  // must match quant_common.h
 const char* kname(QType t) {
   switch (t) {
     case QType::F32: return "f32"; case QType::F16: return "f16"; case QType::BF16: return "bf16";
-    case QType::Q8_0: return "q8_0"; case QType::Q5_K: return "q5_k"; case QType::Q6_K: return "q6_k";
+    case QType::Q4_0: return "q4_0"; case QType::Q8_0: return "q8_0"; case QType::Q5_K: return "q5_k"; case QType::Q6_K: return "q6_k";
     case QType::IQ1_S: return "iq1_s"; case QType::IQ1_M: return "iq1_m";
     case QType::IQ2_XXS: return "iq2_xxs"; case QType::IQ2_XS: return "iq2_xs";
     default: return nullptr;
@@ -41,7 +41,7 @@ int gpu_qk(QType t) { return block_elems(t) == 1 ? 256 : block_elems(t); }
 int gpu_lpb(QType t) {
   switch (t) {
     case QType::F32: case QType::F16: case QType::BF16: return 32;
-    case QType::Q8_0: return 4;
+    case QType::Q4_0: case QType::Q8_0: return 4;
     default: return 16;
   }
 }
@@ -148,7 +148,7 @@ void encode_matvec_n(Enc& e, QType t, const Buffer& W, int rows, int cols, const
   if (n == 1) { encode_matvec(e, t, W, rows, cols, X, Y, accumulate, groups); return; }
   // n >= 8: FP32 ALU work (n FMAs per weight) exceeds the weight-streaming time; the tensor-API tile path wins
   static const long mm_min = env_int("MACSEEK_MVN_MM_MIN", 8);
-  if (mm_min > 0 && n >= mm_min && groups == 1 && cols % 128 == 0 && kname(t)) {
+  if (mm_min > 0 && n >= mm_min && groups == 1 && cols % 128 == 0 && t != QType::Q4_0 && kname(t)) {
     encode_matmul(e, t, W, rows, cols, X, Y, n, accumulate);
     return;
   }

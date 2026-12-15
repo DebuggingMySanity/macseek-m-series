@@ -85,6 +85,31 @@ struct QB_BF16 {
   }
 };
 
+// ---------------- Q4_0: {half d; uchar qs[16]} 18 B (split nibbles: lo=0..15, hi=16..31). 4 lanes/block, 8 el each ----
+struct QB_Q4_0 {
+  static constexpr constant int QK = 32, BB = 18, LPB = 4, EPL = 8, X4 = 2;
+  static constexpr constant bool EXACT_DOT_B = false;
+  static inline ushort pos(ushort sub, ushort i) { return (i & 4) ? (16 + 4 * sub + (i & 3)) : (4 * sub + (i & 3)); }
+  static inline void load_x(device const float* xb, ushort sub, thread float4* xr) {
+    xr[0] = *(device const float4*)(xb + 4 * sub); xr[1] = *(device const float4*)(xb + 16 + 4 * sub);
+  }
+  static inline void load_x_tg(threadgroup const float* xb, ushort sub, thread float4* xr) {
+    xr[0] = *(threadgroup const float4*)(xb + 4 * sub); xr[1] = *(threadgroup const float4*)(xb + 16 + 4 * sub);
+  }
+  static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
+    const float d = q_ldh(b);
+    const uint q = q_ld32(b + 2 + 4 * sub);
+    w[0] = d * float4(int4(int(q & 15u) - 8, int((q >> 8) & 15u) - 8, int((q >> 16) & 15u) - 8, int((q >> 24) & 15u) - 8));
+    w[1] = d * float4(int4(int((q >> 4) & 15u) - 8, int((q >> 12) & 15u) - 8, int((q >> 20) & 15u) - 8, int((q >> 28) & 15u) - 8));
+  }
+  static inline float dot(device const uchar* b, ushort sub, thread const float4* xr) {
+    const uint q = q_ld32(b + 2 + 4 * sub);
+    const float4 lo = float4(int4(int(q & 15u) - 8, int((q >> 8) & 15u) - 8, int((q >> 16) & 15u) - 8, int((q >> 24) & 15u) - 8));
+    const float4 hi = float4(int4(int((q >> 4) & 15u) - 8, int((q >> 12) & 15u) - 8, int((q >> 20) & 15u) - 8, int((q >> 28) & 15u) - 8));
+    return q_ldh(b) * (metal::dot(lo, xr[0]) + metal::dot(hi, xr[1]));
+  }
+};
+
 // ---------------- Q8_0: {half d; int8 qs[32]} 34 B. 4 lanes per block, 8 elements each ----------------
 struct QB_Q8_0 {
   static constexpr constant int QK = 32, BB = 34, LPB = 4, EPL = 8, X4 = 2;
