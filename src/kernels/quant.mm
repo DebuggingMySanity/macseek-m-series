@@ -556,10 +556,12 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
                 0u, 0u, 1, 0, 0u, (uint32_t)n};
   static void* pso_gur[40] = {};
   static void* pso_guru1[40] = {};
+  static void* pso_guru2[40][3] = {};
   static void* pso_guruM[40] = {};
   static void* pso_dr[40][5] = {};
   static const long gu_dedup_env = env_int("MACSEEK_MOE_GU_DEDUP", -1);
-  // 1) Routed gate+up+SwiGLU: auto uses 2-dispatch u1+uM dedup on IQ2_XXS (-45..100 us/layer) and 2D on IQ1_S (faster L2+NR=2).
+  static const long gu_u2_mode = env_int("MACSEEK_MOE_GU_U2", 2);  // 0=u1+uM, 1=u1+u2_r1+uM3+, 2=u1+u2_r2+uM3+
+  // 1) Routed gate+up+SwiGLU: auto uses indirect u1+uM (or u1+u2+uM3+) dedup on IQ1_S & IQ2_XXS.
   if (part == 0 || part == 1) {
     const int ks = (int)env_gu_ks;
     args.ksplit = ks;
@@ -581,21 +583,54 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
       e.set_threadgroup_memory(0, sizeof(float) * rpt1 * 2 * ks);
       if (ind_buf) e.dispatch_indirect(ind_buf, 0, 32 * rsg1 * ks);
       else e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsg1 * ks);
-      // Dispatch B (concurrent, disjoint h rows): nu>=2 dedup path (NR=1, rsg=8 -> 8 rows/TG)
-      const int nrM = 1, rsgM = 8, rptM = nrM * rsgM;
-      args.tiles = (kExpertInter + rptM - 1) / rptM;
-      void* pM = (ti >= 0 && ti < 40) ? pso_guruM[ti] : nullptr;
-      if (!pM) {
-        pM = Device::get().pipeline(std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
-        if (ti >= 0 && ti < 40) pso_guruM[ti] = pM;
+      if (gu_u2_mode > 0 && ind_buf) {
+        // Dispatch B1: specialized branchless nu==2 path
+        const int nr2 = gu_u2_mode == 2 ? 2 : 1, rsg2 = gu_u2_mode == 2 ? 4 : 8, rpt2 = nr2 * rsg2;
+        args.tiles = (kExpertInter + rpt2 - 1) / rpt2;
+        void* p2 = (ti >= 0 && ti < 40) ? pso_guru2[ti][nr2] : nullptr;
+        if (!p2) {
+          p2 = Device::get().pipeline(std::string("q_moe_gu_t_r_u2_") + r_gu + "_r" + std::to_string(nr2));
+          if (ti >= 0 && ti < 40) pso_guru2[ti][nr2] = p2;
+        }
+        e.set_pipeline(p2);
+        e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
+        e.set_buffer(3, a.weights);
+        e.set_buffer(4, uniq_table.sub(72 * sizeof(UniqueGuDesc), 24 * sizeof(UniqueGuDesc)));
+        e.set_threadgroup_memory(0, sizeof(float) * rpt2 * 2 * ks);
+        e.dispatch_indirect(ind_buf, 24, 32 * rsg2 * ks);
+        // Dispatch B2: nu>=3 dedup path (0 TGs at n==2!)
+        if (n >= 3) {
+          const int nrM = 1, rsgM = 8, rptM = nrM * rsgM;
+          args.tiles = (kExpertInter + rptM - 1) / rptM;
+          void* pM = (ti >= 0 && ti < 40) ? pso_guruM[ti] : nullptr;
+          if (!pM) {
+            pM = Device::get().pipeline(std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
+            if (ti >= 0 && ti < 40) pso_guruM[ti] = pM;
+          }
+          e.set_pipeline(pM);
+          e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
+          e.set_buffer(3, a.weights);
+          e.set_buffer(4, uniq_table.sub(96 * sizeof(UniqueGuDesc), 16 * sizeof(UniqueGuDesc)));
+          e.set_threadgroup_memory(0, sizeof(float) * rptM * 2 * ks);
+          e.dispatch_indirect(ind_buf, 36, 32 * rsgM * ks);
+        }
+      } else {
+        // Dispatch B (concurrent, disjoint h rows): nu>=2 dedup path (NR=1, rsg=8 -> 8 rows/TG)
+        const int nrM = 1, rsgM = 8, rptM = nrM * rsgM;
+        args.tiles = (kExpertInter + rptM - 1) / rptM;
+        void* pM = (ti >= 0 && ti < 40) ? pso_guruM[ti] : nullptr;
+        if (!pM) {
+          pM = Device::get().pipeline(std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
+          if (ti >= 0 && ti < 40) pso_guruM[ti] = pM;
+        }
+        e.set_pipeline(pM);
+        e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
+        e.set_buffer(3, a.weights);
+        e.set_buffer(4, ind_buf ? uniq_table.sub(48 * sizeof(UniqueGuDesc), 24 * sizeof(UniqueGuDesc)) : uniq_table);
+        e.set_threadgroup_memory(0, sizeof(float) * rptM * 2 * ks);
+        if (ind_buf) e.dispatch_indirect(ind_buf, 12, 32 * rsgM * ks);
+        else e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsgM * ks);
       }
-      e.set_pipeline(pM);
-      e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
-      e.set_buffer(3, a.weights);
-      e.set_buffer(4, ind_buf ? uniq_table.sub(48 * sizeof(UniqueGuDesc), 24 * sizeof(UniqueGuDesc)) : uniq_table);
-      e.set_threadgroup_memory(0, sizeof(float) * rptM * 2 * ks);
-      if (ind_buf) e.dispatch_indirect(ind_buf, 12, 32 * rsgM * ks);
-      else e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsgM * ks);
     } else {
       const int nr = 2, rsg = 4, rows_per_tg = nr * rsg;
       args.tiles = (kExpertInter + rows_per_tg - 1) / rows_per_tg;

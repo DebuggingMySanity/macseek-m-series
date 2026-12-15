@@ -383,15 +383,13 @@ struct QB_IQ1S_T {
     return u;
   }
   static inline float dot_b(thread const Block& u, thread const float4* xr, float acc) {
+    #pragma clang fp reassociate(off)
     const float d0 = metal::dot(float4(u.h[0]), xr[0]);
     const float d1 = metal::dot(float4(u.h[1]), xr[1]);
     const float d2 = metal::dot(float4(u.h[2]), xr[2]);
     const float d3 = metal::dot(float4(u.h[3]), xr[3]);
-    {
-      #pragma clang fp reassociate(off)
-      const float inner = ((d0 + (d1 + float(u.delta) * xr[EPL / 4].x)) + d2) + d3;
-      return acc + inner * u.dl;
-    }
+    const float inner = ((d0 + metal::fma(float(u.delta), xr[EPL / 4].x, d1)) + d2) + d3;
+    return metal::fma(inner, u.dl, acc);
   }
 };
 

@@ -187,18 +187,34 @@ int main() {
       ms::Buffer bX = dev.alloc(X.size() * 4), bW = dev.alloc(W.size() * 4);
       ms::Buffer bY1 = dev.alloc((size_t)N * D * 4), bYn = dev.alloc((size_t)N * D * 4);
       ms::Buffer scr1 = dev.alloc(mq::moe_decode_scratch_bytes()), scrn = dev.alloc(mq::moe_verify_scratch_bytes(N));
-      ms::Buffer ptbl = dev.alloc((size_t)N * 6 * 24), utbl = dev.alloc((size_t)N * 6 * sizeof(mq::UniqueGuDesc));
+      ms::Buffer ptbl = dev.alloc((size_t)N * 6 * 24), utbl = dev.alloc(8192), indb = dev.alloc(64);
       memcpy(bX.cpu(), X.data(), X.size() * 4); memcpy(bW.cpu(), W.data(), W.size() * 4);
       uint64_t* pt = (uint64_t*)ptbl.cpu();
-      mq::UniqueGuDesc* ut = (mq::UniqueGuDesc*)utbl.cpu();
-      for (int u = 0; u < N * 6; u++) ut[u].n_uses = 0;
-      for (int u = 0; u < NU; u++) { ut[u].g = gp[u]; ut[u].u = up[u]; }
+      mq::UniqueGuDesc tmp_u[48];
+      for (int u = 0; u < NU; u++) { tmp_u[u].g = gp[u]; tmp_u[u].u = up[u]; tmp_u[u].n_uses = 0; tmp_u[u].pad = 0; }
       for (int t = 0; t < N; t++) for (int k = 0; k < 6; k++) {
         int u = (t + k) % NU;
         int i = t * 6 + k;
         pt[i * 3 + 0] = gp[u]; pt[i * 3 + 1] = up[u]; pt[i * 3 + 2] = dp[u];
-        ut[u].tk[ut[u].n_uses++] = (uint32_t)((t << 4) | k);
+        tmp_u[u].tk[tmp_u[u].n_uses++] = (uint32_t)((t << 4) | k);
       }
+      auto* ut1 = (mq::UniqueGuDesc*)utbl.cpu();
+      auto* utM = ut1 + 48; auto* ut2 = ut1 + 72; auto* ut3 = ut1 + 96;
+      uint32_t nu1 = 0, nuM = 0, nu2 = 0, nu3 = 0;
+      for (int u = 0; u < NU; u++) {
+        if (tmp_u[u].n_uses == 1u) ut1[nu1++] = tmp_u[u];
+        else if (tmp_u[u].n_uses >= 2u) {
+          utM[nuM++] = tmp_u[u];
+          if (tmp_u[u].n_uses == 2u) ut2[nu2++] = tmp_u[u];
+          else ut3[nu3++] = tmp_u[u];
+        }
+      }
+      auto* ind = (uint32_t*)indb.cpu();
+      const uint32_t kGuTiles = (mq::kExpertInter + 7) / 8;
+      ind[0] = kGuTiles * nu1; ind[1] = 1; ind[2] = 1;
+      ind[3] = kGuTiles * nuM; ind[4] = 1; ind[5] = 1;
+      ind[6] = kGuTiles * nu2; ind[7] = 1; ind[8] = 1;
+      ind[9] = kGuTiles * nu3; ind[10] = 1; ind[11] = 1;
       {
         ms::Enc e;
         e.use_resources({arena});
@@ -211,7 +227,7 @@ int main() {
         }
         mq::MoeDecodeArgs an; an.t_gate_up = qt; an.t_down = qt; an.n_routed = 6; an.has_shared = false;
         an.weights = bW; an.x = bX; an.y = bYn; an.scratch = scrn;
-        mq::encode_moe_verify_routed(e, an, utbl, ptbl, N);
+        mq::encode_moe_verify_routed(e, an, utbl, ptbl, N, 0, indb);
         e.wait();
       }
       int diff = 0;
@@ -220,7 +236,7 @@ int main() {
       for (int i = 0; i < N * D; i++) if (u1[i] != un[i]) { diff++; maxu = std::max(maxu, std::abs((int)u1[i] - (int)un[i])); maxd = std::max(maxd, std::fabs(f1[i] - fn[i])); }
       printf("  bitwise moe_verify %-7s (n=%d): %d/%d differ max_ulp=%d max_abs=%.2e %s\n", mq::type_name(qt), N, diff, N * D, maxu, maxd, diff ? "DIFF" : "BIT-EXACT");
       dev.release(arena); dev.release(bX); dev.release(bW); dev.release(bY1); dev.release(bYn);
-      dev.release(scr1); dev.release(scrn); dev.release(ptbl); dev.release(utbl);
+      dev.release(scr1); dev.release(scrn); dev.release(ptbl); dev.release(utbl); dev.release(indb);
     }
   }
   printf(fails ? "FAILED (%d)\n" : "all OK\n", fails);
