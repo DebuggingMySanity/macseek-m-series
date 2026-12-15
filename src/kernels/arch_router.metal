@@ -165,11 +165,14 @@ kernel void arch_router_fused_bf16_n(device const float* x [[buffer(0)]],
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (uint c = lane; c < ARCH_DIM / 4; c += 32) {
       float4 wv = as_type<float4>(uint4(wr[c]) << 16);
-      for (uint t = 0; t < n; t++) acc[t] += dot(wv, xv[(ulong)t * (ARCH_DIM / 4) + c]);
+      _Pragma("unroll") for (uint t = 0; t < 8; t++)
+        if (t < n) acc[t] += dot(wv, xv[(ulong)t * (ARCH_DIM / 4) + c]);
     }
-    for (uint t = 0; t < n; t++) {
-      float v = simd_sum(acc[t]);
-      if (lane == 0) logits[(ulong)t * ARCH_NEXP + e] = v;
+    _Pragma("unroll") for (uint t = 0; t < 8; t++) {
+      if (t < n) {
+        float v = simd_sum(acc[t]);
+        if (lane == 0) logits[(ulong)t * ARCH_NEXP + e] = v;
+      }
     }
   }
   if (!arch_last_group(counter, p.n_groups, tid, &flag)) return;
@@ -202,11 +205,14 @@ kernel void arch_router_fused_f32_n(device const float* x [[buffer(0)]],
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (uint c = lane; c < ARCH_DIM / 4; c += 32) {
       float4 wv = wr[c];
-      for (uint t = 0; t < n; t++) acc[t] += dot(wv, xv[(ulong)t * (ARCH_DIM / 4) + c]);
+      _Pragma("unroll") for (uint t = 0; t < 8; t++)
+        if (t < n) acc[t] += dot(wv, xv[(ulong)t * (ARCH_DIM / 4) + c]);
     }
-    for (uint t = 0; t < n; t++) {
-      float v = simd_sum(acc[t]);
-      if (lane == 0) logits[(ulong)t * ARCH_NEXP + e] = v;
+    _Pragma("unroll") for (uint t = 0; t < 8; t++) {
+      if (t < n) {
+        float v = simd_sum(acc[t]);
+        if (lane == 0) logits[(ulong)t * ARCH_NEXP + e] = v;
+      }
     }
   }
   if (!arch_last_group(counter, p.n_groups, tid, &flag)) return;

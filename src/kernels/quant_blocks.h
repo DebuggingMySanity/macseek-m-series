@@ -267,7 +267,7 @@ struct QB_Q5K {
     const half2 dd = *(device const half2*)b;
     return (float(dd.x) * s) * q_u8x4((ql & 0x0F0F0F0Fu) | ((qh & 0x01010101u) << 4)) - (float(dd.y) * m);
   }
-  struct Block { float4 q[4]; half4 sm; float d, dm; };
+  struct Block { half4 q[4]; half4 sm; float d, dm; };
   static inline Block unpack(device const uchar* b, ushort sub) {
     const int j = sub >> 2, l0 = 8 * (sub & 3);
     const uint ql0 = *(device const uint*)(b + 48 + 32 * j + l0);
@@ -294,15 +294,15 @@ struct QB_Q5K {
     Block u;
     u.d = float(dd.x); u.dm = float(dd.y);
     u.sm = half4(sc0, sc1, mc0, mc1);
-    u.q[0] = q_u8x4((ql0 & 0x0F0F0F0Fu) | ((qh0 & 0x01010101u) << 4));
-    u.q[1] = q_u8x4((ql1 & 0x0F0F0F0Fu) | ((qh1 & 0x01010101u) << 4));
-    u.q[2] = q_u8x4(((ql0 >> 4) & 0x0F0F0F0Fu) | ((qh0 & 0x02020202u) << 3));
-    u.q[3] = q_u8x4(((ql1 >> 4) & 0x0F0F0F0Fu) | ((qh1 & 0x02020202u) << 3));
+    u.q[0] = half4(q_u8x4((ql0 & 0x0F0F0F0Fu) | ((qh0 & 0x01010101u) << 4)));
+    u.q[1] = half4(q_u8x4((ql1 & 0x0F0F0F0Fu) | ((qh1 & 0x01010101u) << 4)));
+    u.q[2] = half4(q_u8x4(((ql0 >> 4) & 0x0F0F0F0Fu) | ((qh0 & 0x02020202u) << 3)));
+    u.q[3] = half4(q_u8x4(((ql1 >> 4) & 0x0F0F0F0Fu) | ((qh1 & 0x02020202u) << 3)));
     return u;
   }
   static inline float dot_b(thread const Block& u, thread const float4* xr, float acc) {
-    const float d0 = metal::dot(u.q[0], xr[0]) + metal::dot(u.q[1], xr[1]);
-    const float d1 = metal::dot(u.q[2], xr[2]) + metal::dot(u.q[3], xr[3]);
+    const float d0 = metal::dot(float4(u.q[0]), xr[0]) + metal::dot(float4(u.q[1]), xr[1]);
+    const float d1 = metal::dot(float4(u.q[2]), xr[2]) + metal::dot(float4(u.q[3]), xr[3]);
     float p_s1, p_m0;
     {
       #pragma clang fp contract(off)

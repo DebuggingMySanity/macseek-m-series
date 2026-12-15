@@ -943,20 +943,26 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         if (pf) prefetch_predicted(l);
       } else {
         if (pf_cancel) cache_->cancel_unused_prefetches(l);
-        if (l == 0 && l0_pred_on && !tforce && (uint32_t)toks[0] < P.l0_tab.size()) {
-          auto& ent = P.l0_tab[(uint32_t)toks[0]];
-          ent.tok = toks[0];
-          for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)rids_cur[k];
-        }
-        if (pred_bias_alpha > 0.f) P.pred_adapt.update_bias(l, (const float*)P.asc.router_logits.cpu(), pred_bias_alpha);
-        if (pred_track) P.pred_adapt.update(l, rids_cur);
-        if (pf) prefetch_predicted(l);   // misses: issue the prefetch before blocking on the demand reads
+        auto dec_post = [&]() {
+          if (l == 0 && l0_pred_on && !tforce && (uint32_t)toks[0] < P.l0_tab.size()) {
+            auto& ent = P.l0_tab[(uint32_t)toks[0]];
+            ent.tok = toks[0];
+            for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)rids_cur[k];
+          }
+          if (pred_bias_alpha > 0.f) P.pred_adapt.update_bias(l, (const float*)P.asc.router_logits.cpu(), pred_bias_alpha);
+          if (pred_track) P.pred_adapt.update(l, rids_cur);
+          if (pf) prefetch_predicted(l);
+        };
+        static const bool dec_late_pf = env_int("MACSEEK_DEC_LATE_PF", 1) != 0;
         if (dec_two_phase && dsync == 2 && lease.ticket) {
+          if (!dec_late_pf) dec_post();
           lease.wait_gu();
           go.signaledValue = b0 + 1 + l;
+          if (dec_late_pf) dec_post();   // run softmax + prefetch in parallel with GPU RoutedGu!
           lease.wait();
           go_dn.signaledValue = b0 + 1 + l;
         } else {
+          dec_post();
           if (lease.ticket) lease.wait();
           go.signaledValue = b0 + 1 + l;
           if (dec_two_phase && dsync == 2) go_dn.signaledValue = b0 + 1 + l;
@@ -1705,20 +1711,26 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     return keep;
   }
 
+  static id<MTLEvent> vchain = [(__bridge id<MTLDevice>)Device::get().device() newEvent];
+  static uint64_t vchain_seq = 0;
+  static const bool use_2cb = env_int("MACSEEK_VERIFY_2CB", 1) != 0;
+  const bool do_2cb = use_2cb && cfg_.n_layers > 2;
+
   Timer tenc;
-  Enc e;
-  auto ce = [&]() { return (__bridge id<MTLComputeCommandEncoder>)e.encoder(); };
-  arch::encode_embed(e, emb_type, P.embrows, (uint32_t)emb_rb, V.h, n, 4);
-  e.barrier();
+  Enc e0;
+  std::unique_ptr<Enc> e1;
+  arch::encode_embed(e0, emb_type, P.embrows, (uint32_t)emb_rb, V.h, n, 4);
+  e0.barrier();
 
   int hcur = 0;
   auto cur_h = [&]() -> const Buffer& { return hcur ? V.h2 : V.h; };
   auto next_h = [&]() -> const Buffer& { return hcur ? V.h : V.h2; };
-  auto mv_n = [&](const W& w, const Buffer& x, const Buffer& y, int groups = 1) {
-    q::encode_matvec_exact_n(e, w.t, w.b, w.rows, w.cols, x, y, n, false, groups);
-  };
 
-  for (int l = 0; l < cfg_.n_layers; l++) {
+  auto encode_layer = [&](Enc& e, int l) {
+    auto ce = [&]() { return (__bridge id<MTLComputeCommandEncoder>)e.encoder(); };
+    auto mv_n = [&](const W& w, const Buffer& x, const Buffer& y, int groups = 1) {
+      q::encode_matvec_exact_n(e, w.t, w.b, w.rows, w.cols, x, y, n, false, groups);
+    };
     const LayerW& L = P.L[l];
     const bool kvsrc = attn::is_kv_source(l), idxsrc = attn::is_index_source(l);
     const int sl = kvsrc ? attn::src_slot(l) : 0;
@@ -1865,20 +1877,30 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
       q::encode_moe_verify_routed(e, m, uniq_l, ptr_l, n, 0, ind_l);
     }
     e.barrier();
-  }
+  };
 
-  // ---- Head: final HC step + output projection + argmax for all n tokens ----
-  if (true) {
+  auto encode_head = [&](Enc& e) {
     arch::HcStep a; a.h_in = cur_h(); a.h_out = cur_h(); a.x_sub = V.sub; a.mix_prev = V.mixF;
     a.norm_w = P.out_norm.b; a.x_out = V.x; a.n = n; a.exact_verify = true;
     arch::encode_hc_step(e, a, P.asc); e.barrier();
-    mv_n(P.head, V.x, V.logits);
+    q::encode_matvec_exact_n(e, P.head.t, P.head.b, P.head.rows, P.head.cols, V.x, V.logits, n);
     e.barrier();
     arch::encode_argmax(e, V.logits, n, cfg_.vocab, V.arg, V.arg_val, P.asc);
     e.barrier();
+  };
+
+  uint64_t vc = 0;
+  if (do_2cb) {
+    encode_layer(e0, 0);
+    encode_layer(e0, 1);
+    vc = ++vchain_seq;
+    e0.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeSignalEvent:vchain value:vc]; });
+  } else {
+    for (int l = 0; l < cfg_.n_layers; l++) encode_layer(e0, l);
+    encode_head(e0);
   }
   const double encode_ms = tenc.ms();
-  e.commit();
+  e0.commit();
   static const float pf_reach_min = (float)env_f("MACSEEK_VERIFY_PF_REACH", 0.50);
   if (l0_pred_on && !P.mem_pressure) {
     int l0_ids[48], l0_cnt = 0;
@@ -2069,12 +2091,21 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     }
     leases.push_back(std::move(lease));
     exp_ms += tx.ms();
+    if (do_2cb && l == 0) {
+      // Encode & commit CB2 (L2..L39 + head) in parallel with GPU executing L0 RoutedDown + 2x engram_kv + L1!
+      e1 = std::make_unique<Enc>();
+      e1->between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:vchain value:vc]; });
+      for (int ll = 2; ll < cfg_.n_layers; ll++) encode_layer(*e1, ll);
+      encode_head(*e1);
+      e1->commit();
+    }
   }
 
   Timer tw_tail;
-  e.wait();
+  if (e1) e1->wait();
+  e0.wait();
   wait_ms += tw_tail.ms();
-  const double gpu_ms = e.gpu_ms();
+  const double gpu_ms = e0.gpu_ms() + (e1 ? e1->gpu_ms() : 0.0);
 
   const uint32_t* argp = (const uint32_t*)V.arg.cpu();
   for (int t = 0; t < n; t++) out_toks[t] = (int32_t)argp[t];

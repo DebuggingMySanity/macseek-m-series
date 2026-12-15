@@ -188,20 +188,20 @@ kernel void q_moe_down_t_r(device const float* h [[buffer(0)]], device float* y 
   const uint step = ks * BPI;
   uint u = kk * BPI + slot;
   uint e = u / nb, ib = u - e * nb;
-  ulong roff[NR];
-  for (int r = 0; r < NR; r++) roff[r] = (ulong)min(row0 + r, a.dim - 1) * a.rb_d_r;
+  const ulong rbase = (ulong)min(row0, a.dim - 1) * a.rb_d_r;
+  const uint rstride = (row0 + NR <= a.dim) ? a.rb_d_r : 0u;
   device const uchar* D = u < nu ? tbl[e].d : nullptr;
   for (; u < nu; u += step) {
     float4 xr[QR::X4];
     QR::load_x(h + e * a.inter + ib * QR::QK, sub, xr);
-    const ulong boff = ib * QR::BB;
+    device const uchar* D0 = D + rbase + (ulong)ib * QR::BB;
     if constexpr (QR::HAS_RAW_HDR) {
       typename QR::RawHdr rh[NR];
-      _Pragma("unroll") for (int r = 0; r < NR; r++) rh[r] = QR::load_raw(D + roff[r] + boff, sub);
+      _Pragma("unroll") for (int r = 0; r < NR; r++) rh[r] = QR::load_raw(D0 + (ulong)r * rstride, sub);
       _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r] += QR::dot_raw(rh[r], sub, xr);
     } else {
       for (int r = 0; r < NR; r++)
-        acc[r] += QR::dot(D + roff[r] + boff, sub, xr);
+        acc[r] += QR::dot(D0 + (ulong)r * rstride, sub, xr);
     }
     ib += step;
     if (ib >= nb) { ib -= nb; e++; if (e < a.n_routed) D = tbl[e].d; }
@@ -618,20 +618,20 @@ kernel void q_moe_down_t_r_b(device const float* h [[buffer(0)]], device float* 
   const uint step = ks * BPI;
   uint u = kk * BPI + slot;
   uint e = u / nb, ib = u - e * nb;
-  ulong roff[NR];
-  for (int r = 0; r < NR; r++) roff[r] = (ulong)min(row0 + r, a.dim - 1) * a.rb_d_r;
+  const ulong rbase = (ulong)min(row0, a.dim - 1) * a.rb_d_r;
+  const uint rstride = (row0 + NR <= a.dim) ? a.rb_d_r : 0u;
   device const uchar* D = u < nu ? tblt[e].d : nullptr;
   for (; u < nu; u += step) {
     float4 xr[QR::X4];
     QR::load_x(ht + e * a.inter + ib * QR::QK, sub, xr);
-    const ulong boff = ib * QR::BB;
+    device const uchar* D0 = D + rbase + (ulong)ib * QR::BB;
     if constexpr (QR::HAS_RAW_HDR) {
       typename QR::RawHdr rh[NR];
-      _Pragma("unroll") for (int r = 0; r < NR; r++) rh[r] = QR::load_raw(D + roff[r] + boff, sub);
+      _Pragma("unroll") for (int r = 0; r < NR; r++) rh[r] = QR::load_raw(D0 + (ulong)r * rstride, sub);
       _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r] += QR::dot_raw(rh[r], sub, xr);
     } else {
       for (int r = 0; r < NR; r++)
-        acc[r] += QR::dot(D + roff[r] + boff, sub, xr);
+        acc[r] += QR::dot(D0 + (ulong)r * rstride, sub, xr);
     }
     ib += step;
     if (ib >= nb) { ib -= nb; e++; if (e < a.n_routed) D = tblt[e].d; }
