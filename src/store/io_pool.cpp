@@ -52,8 +52,14 @@ void IoPool::submit(std::vector<IoRequestPtr>& rs) {
       q_[r->priority ? 1 : 0].push_back(r);
     }
   }
-  if (chunks) cv_.notify_one();   // chain wake-up: woken workers wake the next one while work remains
+  if (chunks > 1) cv_.notify_all();
+  else if (chunks == 1) cv_.notify_one();
   rs.clear();
+}
+
+size_t IoPool::queued_prefetch_requests() const {
+  std::lock_guard<std::mutex> g(mu_);
+  return q_[1].size();
 }
 
 void IoPool::promote(IoRequest* r) {
@@ -110,10 +116,14 @@ void IoPool::run(int id) {
       // Global gate+up-first priority within demand queue q_[0]: issue all tag==0 (gate+up) chunks across all miss
       // experts in the layer before any expert's tag==1 (down) chunks, so wait_gu() fires as early as possible!
       // (Keep FIFO on q_[1] prefetches so highest-ranked prefetch finishes completely before cancel.)
+      static const bool pf_gu2 = !getenv("MACSEEK_IO_PF_GU2") || atoi(getenv("MACSEEK_IO_PF_GU2")) != 0;
       if (!q_[0].empty() && q.size() > 1 && q[0]->chunks[q[0]->next].tag != 0) {
         for (size_t i = 1; i < q.size(); i++) {
           if (q[i]->chunks[q[i]->next].tag == 0) { pick = i; break; }
         }
+      } else if (pf_gu2 && q_[0].empty() && q.size() > 1 && q[0]->chunks[q[0]->next].tag != 0) {
+        // Top-2 gate+up-first within prefetch queue q_[1] so 2 predicted misses pass wait_gu() in parallel!
+        if (q[1]->chunks[q[1]->next].tag == 0) pick = 1;
       }
       r = q[pick];
       idx = r->next++;

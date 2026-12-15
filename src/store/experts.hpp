@@ -57,6 +57,8 @@ class EvictionPolicy {
   virtual void on_evict(int slot, uint32_t key) = 0;
   // optional per-layer access weight (e.g. stall-weighted LFU prioritizes layers with unhidden misses)
   virtual void set_layer_weight(int /*layer*/, double /*w*/) {}
+  // optional bulk frequency weight update (e.g. token-weighted prefill routing counts)
+  virtual void add_weight(uint32_t /*key*/, double /*w*/) {}
   // pick a victim of class cls with evictable(slot) == true; -1 if none
   virtual int victim(int cls, bool (*evictable)(const void* ctx, int slot), const void* ctx) = 0;
 };
@@ -178,6 +180,8 @@ class ExpertCache {
   ExpertLease ensure(int layer, const int* ids, int n, int n_firm = -1);
   ExpertLease ensure(int layer, const std::vector<int>& ids) { return ensure(layer, ids.data(), (int)ids.size()); }
   void commit_access(int layer, const int* ids, int n);
+  // Record token-weighted routing counts (e.g. during prefill) into access_ and LFU policy.
+  void record_weights(int layer, const int* counts, int n_exp);
   // Prefetch: low-priority loads for absent experts (skipped if no evictable slot). Returns number issued.
   // If max_issue > 0, stops after issuing at most max_issue new SSD reads (already-resident experts don't count).
   int prefetch(int layer, const int* ids, int n, int max_issue = 0);

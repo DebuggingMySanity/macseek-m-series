@@ -53,13 +53,14 @@ class IoPool {
   void submit(std::vector<IoRequestPtr>& rs);   // batch: one lock + one wake-up for all (cleared on return)
   void promote(IoRequest* r);        // move a queued low-priority request to the demand queue (no-op otherwise)
   void cancel(IoRequest* r);         // cancel unstarted chunks of a low-priority prefetch request
+  size_t queued_prefetch_requests() const;
   int threads() const { return (int)workers_.size(); }
   uint64_t reads() const { return reads_.load(); }
   uint64_t bytes() const { return bytes_.load(); }
 
  private:
   void run(int id);
-  std::mutex mu_;
+  mutable std::mutex mu_;
   std::condition_variable cv_;
   std::deque<IoRequestPtr> q_[2];
   bool stop_ = false;

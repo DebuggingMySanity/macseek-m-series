@@ -1163,7 +1163,14 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         }
       }
       std::vector<std::vector<int>> toks_of(384);
-      for (int t = 0; t < n; t++) for (int k = 0; k < 6; k++) toks_of[ids[t * 6 + k]].push_back(t * 6 + k);
+      int exp_cnts[384] = {};
+      for (int t = 0; t < n; t++) for (int k = 0; k < 6; k++) {
+        int eid = ids[t * 6 + k];
+        toks_of[eid].push_back(t * 6 + k);
+        exp_cnts[eid]++;
+      }
+      static const bool pf_w_lfu = env_int("MACSEEK_PF_WEIGHTED_LFU", 1) != 0;
+      if (pf_w_lfu && n >= 64) cache_->record_weights(l, exp_cnts, 384);
       std::vector<int> used;
       for (int x = 0; x < 384; x++) if (!toks_of[x].empty()) used.push_back(x);
       // cached experts first, so the GPU starts while misses load
@@ -1180,11 +1187,18 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       static uint64_t pval = 0;
       std::vector<std::unique_ptr<Enc>> encs(ngroups);
       auto group_ids = [&](int gi) { return std::vector<int>(used.begin() + gi * G, used.begin() + std::min((int)used.size(), (gi + 1) * G)); };
+      static const bool pf_pin_l = env_int("MACSEEK_PF_PIN", 1) != 0;
+      static const bool pf_pin_bal_l = env_int("MACSEEK_PF_PIN_BALANCED", 1) != 0;
+      static const int pf_pin_pl_l = (int)env_int("MACSEEK_PF_PIN_FREE_PER_LAYER", 30);
+      static const int pf_pin_min_l = (int)env_int("MACSEEK_PF_PIN_MIN_CLASS", 320);
       if (ngroups > 0) leases[0] = cache_->ensure(l, group_ids(0));
       for (int gi = 0; gi < ngroups; gi++) {
         if (gi + 1 < ngroups) leases[gi + 1] = cache_->ensure(l, group_ids(gi + 1));  // overlap I/O with this group
-        else if (!pf_pred && !pf_lead_early && pf_lead > 0 && n >= pf_prefetch_min && l + 1 < cfg_.n_layers)
+        else if (!pf_pred && !pf_lead_early && pf_lead > 0 && n >= pf_prefetch_min && l + 1 < cfg_.n_layers) {
+          // Pin layer l's hottest resident experts BEFORE prefetch(l+1) evicts them!
+          if (pf_pin_l && pf_pin_bal_l && n >= 1024) pinned_ += cache_->pin_layer_resident(l, pf_pin_pl_l, pf_pin_min_l);
           cache_->prefetch(l + 1, all_ids.data(), std::min(384, pf_lead));  // overlap l+1 with l's last group + l+1 attn
+        }
         if (gi >= 2) { encs[gi - 2]->wait(); moe_gpu_ms += encs[gi - 2]->gpu_ms(); encs[gi - 2].reset(); }  // scratch reuse
         std::vector<int> gids = group_ids(gi);
         const int sb = gi & 1;
@@ -1238,10 +1252,6 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         (void)total;
       }
       for (auto& x : encs) if (x) { x->wait(); moe_gpu_ms += x->gpu_ms(); }
-      static const bool pf_pin_l = env_int("MACSEEK_PF_PIN", 1) != 0;
-      static const bool pf_pin_bal_l = env_int("MACSEEK_PF_PIN_BALANCED", 1) != 0;
-      static const int pf_pin_pl_l = (int)env_int("MACSEEK_PF_PIN_FREE_PER_LAYER", 30);
-      static const int pf_pin_min_l = (int)env_int("MACSEEK_PF_PIN_MIN_CLASS", 320);
       if (pf_pin_l && pf_pin_bal_l && n >= 1024) {
         pinned_ += cache_->pin_layer_resident(l, pf_pin_pl_l, pf_pin_min_l);
       }
@@ -1932,10 +1942,12 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
         return votes[a] != votes[b] ? votes[a] > votes[b] : best_sc[a] > best_sc[b];
       });
     }
+    static const int vpf_max_issue = (int)env_int("MACSEEK_VERIFY_PF_MAX_ISSUE", 2);
     const int max_pf = std::min(cand_cnt, 8 + 2 * n);
-    if (max_pf > 0) cache_->prefetch(l + 1, cand_ids, max_pf);
+    if (max_pf > 0) cache_->prefetch(l + 1, cand_ids, max_pf, vpf_max_issue > 0 ? vpf_max_issue + n : 0);
     if (verify_pred_d2 && l + 2 < cfg_.n_layers) {
       const float* bias2 = (const float*)P.L[l + 2].bias.b.cpu();
+      const float* bema2 = pred_bias_alpha > 0.f ? P.pred_adapt.bias_ema[l + 2] : nullptr;
       uint8_t v2[384] = {};
       float bs2[384];
       int c2[64], cc2 = 0;
@@ -1945,7 +1957,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
         const float* lg2 = (const float*)V.plog2.cpu() + (size_t)t * 384;
         std::pair<float, int> sc[384];
         for (int x = 0; x < 384; x++) {
-          float v = lg2[x];
+          float v = bema2 ? (lg2[x] + bema2[x]) : lg2[x];
           float sp = v > 20.f ? v : std::log1p(std::exp(v));
           sc[x] = {std::sqrt(sp) + bias2[x], x};
         }
@@ -1961,7 +1973,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
         std::sort(c2, c2 + cc2, [&](int a, int b) { return v2[a] != v2[b] ? v2[a] > v2[b] : bs2[a] > bs2[b]; });
       }
       const int max_pf2 = std::min(cc2, verify_pred_k2 + n);
-      if (max_pf2 > 0) cache_->prefetch(l + 2, c2, max_pf2);
+      if (max_pf2 > 0) cache_->prefetch(l + 2, c2, max_pf2, vpf_max_issue > 0 ? 2 : 0);
     }
   };
 
@@ -2024,7 +2036,6 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     ind[6] = kGuTiles * n_u2; ind[7] = 1u; ind[8] = 1u;
     ind[9] = kGuTiles * n_u3; ind[10] = 1u; ind[11] = 1u;
     auto post_layer = [&]() {
-      if (pf_cancel) cache_->cancel_unused_prefetches(l);
       if (l == 0 && l0_pred_on) {
         for (int t = 0; t < n; t++) {
           if ((uint32_t)toks[t] >= P.l0_tab.size()) continue;
@@ -2036,17 +2047,22 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
       if (pred_bias_alpha > 0.f) P.pred_adapt.update_bias(l, (const float*)P.asc.router_logits.cpu(), pred_bias_alpha);
       prefetch_next_n(l);
     };
+    static const bool v_late_pf = env_int("MACSEEK_VERIFY_LATE_PF", 1) != 0;
     if (!lease.ticket) {
       vgo.signaledValue = b0 + 1 + (uint64_t)l;
       if (two_phase) vgo_dn.signaledValue = b0 + 1 + (uint64_t)l;
+      if (pf_cancel) cache_->cancel_unused_prefetches(l);
       post_layer();
     } else if (two_phase) {
-      post_layer();
+      if (pf_cancel) cache_->cancel_unused_prefetches(l);
+      if (!v_late_pf) post_layer();
       lease.wait_gu();
-      vgo.signaledValue = b0 + 1 + (uint64_t)l;     // release routed gate+up while SSD reads down!
+      vgo.signaledValue = b0 + 1 + (uint64_t)l;     // release routed gate+up IMMEDIATELY while SSD reads down!
+      if (v_late_pf) post_layer();                  // run softmax/prefetch_next_n in parallel with GPU RoutedGu!
       lease.wait();
       vgo_dn.signaledValue = b0 + 1 + (uint64_t)l;  // release routed down
     } else {
+      if (pf_cancel) cache_->cancel_unused_prefetches(l);
       post_layer();
       lease.wait();
       vgo.signaledValue = b0 + 1 + (uint64_t)l;

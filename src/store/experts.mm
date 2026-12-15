@@ -529,7 +529,20 @@ void ExpertCache::commit_access(int layer, const int* ids, int n) {
   }
 }
 
+void ExpertCache::record_weights(int layer, const int* counts, int n_exp) {
+  if (n_exp <= 0) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  for (int e = 0; e < n_exp; e++) {
+    if (counts[e] <= 0) continue;
+    uint32_t k = key(layer, e);
+    access_[k] += (uint64_t)counts[e];
+    p_->policy->add_weight(k, std::log1p((double)counts[e]));
+  }
+}
+
 int ExpertCache::prefetch(int layer, const int* ids, int n, int max_issue) {
+  static const int qdepth_cap = getenv("MACSEEK_PF_QDEPTH_CAP") ? atoi(getenv("MACSEEK_PF_QDEPTH_CAP")) : 0;
+  if (qdepth_cap > 0 && (int)pool_->queued_prefetch_requests() >= qdepth_cap) return 0;
   std::unique_lock<std::mutex> lk(mu_);
   int issued = 0;
   const int cls = layer_class_[layer];

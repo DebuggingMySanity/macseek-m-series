@@ -74,6 +74,9 @@ class LfuPolicy : public EvictionPolicy {
       layer_w_[layer] = w;
     }
   }
+  void add_weight(uint32_t k, double w) override {
+    if (k < count_.size()) count_[k] += w;
+  }
   void on_insert(int s, uint32_t k) override { unlink_cold(s); slot_key_[s] = k; last_[s] = ++tick_; }
   void on_insert_cold(int s, uint32_t k) override {
     slot_key_[s] = k; last_[s] = ++tick_;
