@@ -514,15 +514,18 @@ kernel void q_moe_gu_t_r_uM(device const float* x [[buffer(0)]], device float* h
       _Pragma("unroll") for (uint j = 0; j < 4; j++) { ag[r][j] = 0.f; au[r][j] = 0.f; }
     for (uint ib = kk * BPI + slot; ib < nb; ib += ks * BPI) {
       const ulong boff = (ulong)ib * QR::BB;
+      typename QR::Block ug[NR], uu[NR];
       _Pragma("unroll") for (int r = 0; r < NR; r++) {
-        typename QR::Block ug = QR::unpack(g + roff[r] + boff, sub);
-        typename QR::Block uu = QR::unpack(up + roff[r] + boff, sub);
-        _Pragma("unroll") for (uint j = 0; j < 4; j++) {
-          if (j < rem) {
-            float4 xr[QR::X4];
-            QR::load_x(x + (ulong)toks[j] * a.dim + ib * QR::QK, sub, xr);
-            ag[r][j] = QR::dot_b(ug, xr, ag[r][j]);
-            au[r][j] = QR::dot_b(uu, xr, au[r][j]);
+        ug[r] = QR::unpack(g + roff[r] + boff, sub);
+        uu[r] = QR::unpack(up + roff[r] + boff, sub);
+      }
+      _Pragma("unroll") for (uint j = 0; j < 4; j++) {
+        if (j < rem) {
+          float4 xr[QR::X4];
+          QR::load_x(x + (ulong)toks[j] * a.dim + ib * QR::QK, sub, xr);
+          _Pragma("unroll") for (int r = 0; r < NR; r++) {
+            ag[r][j] = QR::dot_b(ug[r], xr, ag[r][j]);
+            au[r][j] = QR::dot_b(uu[r], xr, au[r][j]);
           }
         }
       }

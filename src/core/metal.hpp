@@ -57,6 +57,7 @@ class Enc {
   template <class T> void set_value(int idx, const T& v) { set_bytes(idx, &v, sizeof(T)); }
   void set_threadgroup_memory(int idx, size_t n);
   void dispatch_groups(uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx, uint32_t ty = 1, uint32_t tz = 1);
+  void dispatch_indirect(const Buffer& indirect, size_t offset, uint32_t tx, uint32_t ty = 1, uint32_t tz = 1);
   void dispatch_threads(uint32_t nx, uint32_t ny, uint32_t nz, uint32_t tx, uint32_t ty = 1, uint32_t tz = 1);
   void use_resources(const std::vector<Buffer>& bufs);  // make buffers resident for indirect (pointer) access
   void barrier();         // memory barrier on buffers between dependent dispatches (concurrent encoder)

@@ -125,7 +125,8 @@ struct Model::Impl {
     Buffer kv_stage;     // half [40][8][512]
     Buffer moe_scratch;  // float [8 * 7 * 2304]
     Buffer ptr_tbl;      // [40] x 4096 B (each: n*6 QDecPtr = 1152 B max)
-    Buffer uniq_tbl;     // [40] x 4096 B (each: n*6 UniqueGuDesc = 2688 B max)
+    Buffer uniq_tbl;     // [40] x 4096 B (each: [0..47] u1 UniqueGuDesc, [48..71] uM UniqueGuDesc = 4032 B)
+    Buffer ind_tbl;      // [40] x 32 B (two MTLDispatchThreadgroupsIndirectArguments for u1 and uM)
     Buffer logits;       // float [8][vocab]
     Buffer arg, arg_val; // uint32 [8], float [8]
     std::vector<char> cst_bak[4];
@@ -1351,6 +1352,7 @@ void Model::warmup_verify(int max_k) {
     V.moe_scratch = AV(q::moe_verify_scratch_bytes(M), "v.moe_scr");
     V.ptr_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.ptr_tbl");
     V.uniq_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.uniq_tbl");
+    V.ind_tbl = AV((size_t)cfg_.n_layers * 32ull, "v.ind_tbl");
     V.logits = AV((size_t)M * cfg_.vocab * 4, "v.logits");
     V.arg = AV(M * 4ull, "v.arg");
     V.arg_val = AV(M * 4ull, "v.arg_val");
@@ -1431,6 +1433,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     V.moe_scratch = AV(q::moe_verify_scratch_bytes(M), "v.moe_scr");
     V.ptr_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.ptr_tbl");
     V.uniq_tbl = AV((size_t)cfg_.n_layers * 4096ull, "v.uniq_tbl");
+    V.ind_tbl = AV((size_t)cfg_.n_layers * 32ull, "v.ind_tbl");
     V.logits = AV((size_t)M * cfg_.vocab * 4, "v.logits");
     V.arg = AV(M * 4ull, "v.arg");
     V.arg_val = AV(M * 4ull, "v.arg_val");
@@ -1813,17 +1816,18 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     e.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:vgo value:val]; });
     [ce() waitForFence:vf_gap];
     if (!arena.empty()) e.use_resources(arena);
-    const Buffer uniq_l = V.uniq_tbl.sub((size_t)l * 4096, (size_t)n * 6 * sizeof(q::UniqueGuDesc));
+    const Buffer uniq_l = V.uniq_tbl.sub((size_t)l * 4096, 4096);
     const Buffer ptr_l = V.ptr_tbl.sub((size_t)l * 4096, (size_t)n * 6 * 3 * 8);
+    const Buffer ind_l = V.ind_tbl.sub((size_t)l * 32, 32);
     if (two_phase) {
-      q::encode_moe_verify_routed(e, m, uniq_l, ptr_l, n, 1);  // gate+up+SwiGLU while SSD finishes down!
+      q::encode_moe_verify_routed(e, m, uniq_l, ptr_l, n, 1, ind_l);  // gate+up+SwiGLU while SSD finishes down!
       [ce() updateFence:vf_gu];
       e.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:vgo_dn value:val]; });
       [ce() waitForFence:vf_gu];
       if (!arena.empty()) e.use_resources(arena);
-      q::encode_moe_verify_routed(e, m, uniq_l, ptr_l, n, 2);  // routed down
+      q::encode_moe_verify_routed(e, m, uniq_l, ptr_l, n, 2, ind_l);  // routed down
     } else {
-      q::encode_moe_verify_routed(e, m, uniq_l, ptr_l, n, 0);
+      q::encode_moe_verify_routed(e, m, uniq_l, ptr_l, n, 0, ind_l);
     }
     e.barrier();
   }
@@ -1928,14 +1932,14 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     }
     ExpertLease lease = cache_->ensure(l, uniq_ids, n_uniq, n_firm);
     uint64_t* ptbl = (uint64_t*)((char*)V.ptr_tbl.cpu() + (size_t)l * 4096);
-    q::UniqueGuDesc* utbl = (q::UniqueGuDesc*)((char*)V.uniq_tbl.cpu() + (size_t)l * 4096);
+    static_assert(72 * sizeof(q::UniqueGuDesc) <= 4096, "uniq_tbl fits 48 u1 + 24 uM");
+    q::UniqueGuDesc tmp_u[48];
     for (int u = 0; u < n_uniq; u++) {
-      utbl[u].g = lease.views[u].gpu[0];
-      utbl[u].u = lease.views[u].gpu[1];
-      utbl[u].n_uses = 0;
-      utbl[u].pad = 0;
+      tmp_u[u].g = lease.views[u].gpu[0];
+      tmp_u[u].u = lease.views[u].gpu[1];
+      tmp_u[u].n_uses = 0;
+      tmp_u[u].pad = 0;
     }
-    for (int u = n_uniq; u < n * 6; u++) utbl[u].n_uses = 0;
     for (int t = 0; t < n; t++) {
       for (int k = 0; k < 6; k++) {
         const int i = t * 6 + k;
@@ -1943,9 +1947,20 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
         ptbl[i * 3 + 0] = lease.views[u].gpu[0];
         ptbl[i * 3 + 1] = lease.views[u].gpu[1];
         ptbl[i * 3 + 2] = lease.views[u].gpu[2];
-        utbl[u].tk[utbl[u].n_uses++] = (uint32_t)((t << 4) | k);
+        tmp_u[u].tk[tmp_u[u].n_uses++] = (uint32_t)((t << 4) | k);
       }
     }
+    q::UniqueGuDesc* utbl1 = (q::UniqueGuDesc*)((char*)V.uniq_tbl.cpu() + (size_t)l * 4096);
+    q::UniqueGuDesc* utblM = utbl1 + 48;
+    uint32_t n_u1 = 0, n_uM = 0;
+    for (int u = 0; u < n_uniq; u++) {
+      if (tmp_u[u].n_uses == 1u) utbl1[n_u1++] = tmp_u[u];
+      else if (tmp_u[u].n_uses >= 2u) utblM[n_uM++] = tmp_u[u];
+    }
+    uint32_t* ind = (uint32_t*)((char*)V.ind_tbl.cpu() + (size_t)l * 32);
+    constexpr uint32_t kGuTiles = (q::kExpertInter + 7) / 8;  // 288
+    ind[0] = kGuTiles * n_u1; ind[1] = 1u; ind[2] = 1u;
+    ind[3] = kGuTiles * n_uM; ind[4] = 1u; ind[5] = 1u;
     auto post_layer = [&]() {
       if (pf_cancel) cache_->cancel_unused_prefetches(l);
       if (l == 0 && l0_pred_on) {

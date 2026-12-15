@@ -543,7 +543,7 @@ void encode_moe_verify_shared(Enc& e, const MoeDecodeArgs& a, int n, bool do_gu,
 }
 
 void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq_table, const Buffer& ptr_table, int n,
-                              int part) {
+                              int part, const Buffer& ind_buf) {
   if (a.n_routed <= 0 || n < 1 || n > 8) return;
   const char* r_gu = moe_routed_name(a.t_gate_up);
   const char* r_d = moe_routed_name(a.t_down);
@@ -564,7 +564,8 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
     const int ks = (int)env_gu_ks;
     args.ksplit = ks;
     const int ti = (int)a.t_gate_up;
-    const bool gu_dedup = gu_dedup_env >= 0 ? (gu_dedup_env != 0) : (a.t_gate_up == QType::IQ2_XXS && n >= 2);
+    const bool gu_dedup = gu_dedup_env >= 0 ? (gu_dedup_env != 0)
+                                            : ((a.t_gate_up == QType::IQ1_S || a.t_gate_up == QType::IQ2_XXS) && n >= 2);
     if (gu_dedup) {
       // Dispatch A: nu==1 fast path (NR=2, rsg=4 -> 8 rows/TG)
       const int nr1 = 2, rsg1 = 4, rpt1 = nr1 * rsg1;
@@ -578,7 +579,8 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
       e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
       e.set_buffer(3, a.weights); e.set_buffer(4, uniq_table);
       e.set_threadgroup_memory(0, sizeof(float) * rpt1 * 2 * ks);
-      e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsg1 * ks);
+      if (ind_buf) e.dispatch_indirect(ind_buf, 0, 32 * rsg1 * ks);
+      else e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsg1 * ks);
       // Dispatch B (concurrent, disjoint h rows): nu>=2 dedup path (NR=1, rsg=8 -> 8 rows/TG)
       const int nrM = 1, rsgM = 8, rptM = nrM * rsgM;
       args.tiles = (kExpertInter + rptM - 1) / rptM;
@@ -589,9 +591,11 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
       }
       e.set_pipeline(pM);
       e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
-      e.set_buffer(3, a.weights); e.set_buffer(4, uniq_table);
+      e.set_buffer(3, a.weights);
+      e.set_buffer(4, ind_buf ? uniq_table.sub(48 * sizeof(UniqueGuDesc), 24 * sizeof(UniqueGuDesc)) : uniq_table);
       e.set_threadgroup_memory(0, sizeof(float) * rptM * 2 * ks);
-      e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsgM * ks);
+      if (ind_buf) e.dispatch_indirect(ind_buf, 12, 32 * rsgM * ks);
+      else e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsgM * ks);
     } else {
       const int nr = 2, rsg = 4, rows_per_tg = nr * rsg;
       args.tiles = (kExpertInter + rows_per_tg - 1) / rows_per_tg;

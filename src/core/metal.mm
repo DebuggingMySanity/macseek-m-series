@@ -249,6 +249,12 @@ void Enc::dispatch_groups(uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx, ui
   [p->ce dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
   enc_stats().dispatches++; g_enc_dirty = true;
 }
+void Enc::dispatch_indirect(const Buffer& indirect, size_t offset, uint32_t tx, uint32_t ty, uint32_t tz) {
+  [p->ce dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>)indirect.buf
+                           indirectBufferOffset:indirect.off + offset
+                          threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+  enc_stats().dispatches++; g_enc_dirty = true;
+}
 void Enc::dispatch_threads(uint32_t nx, uint32_t ny, uint32_t nz, uint32_t tx, uint32_t ty, uint32_t tz) {
   [p->ce dispatchThreads:MTLSizeMake(nx, ny, nz) threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
   enc_stats().dispatches++; g_enc_dirty = true;
