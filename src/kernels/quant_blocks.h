@@ -197,7 +197,7 @@ struct QB_IQ1S_T {
     xr[EPL / 4] = float4(metal::dot(s, float4(1.f)), 0, 0, 0);
   }
   static inline uint qsbytes(device const uchar* b, int ib, int l0) {
-    return G == 4 ? q_ld32(b + 2 + 4 * ib) : uint(q_ld16(b + 2 + 4 * ib + l0));
+    return G == 4 ? q_ld32(b + 2 + 4 * ib) : G == 2 ? uint(q_ld16(b + 2 + 4 * ib + l0)) : uint(b[2 + 4 * ib + l0]);
   }
   static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
     const int ib = (EPL * sub) >> 5, l0 = ((EPL * sub) & 31) >> 3;
@@ -237,7 +237,7 @@ struct QB_IQ2XXS_T {
     for (int k = 0; k < EPL / 4; k++) xr[k] = p[k];
   }
   static inline uint idxbytes(device const uchar* b, int ib, int l0) {
-    return G == 4 ? q_ld32(b + 2 + 8 * ib) : uint(q_ld16(b + 2 + 8 * ib + l0));
+    return G == 4 ? q_ld32(b + 2 + 8 * ib) : G == 2 ? uint(q_ld16(b + 2 + 8 * ib + l0)) : uint(b[2 + 8 * ib + l0]);
   }
   static inline uint4 sgrid(uint idx, uint a1, int l) {
     return q_tbl4(q_iq2xxs_gridh, idx) ^ q_tbl4(q_iq2_signh, (a1 >> (7 * l)) & 127);
@@ -375,5 +375,5 @@ struct QB_IQ2XS {
 };
 
 // production choice (bench_qmatvec: 16 lanes beat 8 on the expert shapes; half tables beat int8 + convert by ~30%)
-typedef QB_IQ1S_T<16> QB_IQ1S;
-typedef QB_IQ2XXS_T<16> QB_IQ2XXS;
+typedef QB_IQ1S_T<8> QB_IQ1S;
+typedef QB_IQ2XXS_T<8> QB_IQ2XXS;

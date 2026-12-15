@@ -67,6 +67,7 @@ class Enc {
   void begin_encoder();
   void commit();          // end encoding + commit (async)
   void wait();            // commit if needed + waitUntilCompleted; aborts on GPU error
+  void discard();         // end encoding and abandon an uncommitted command buffer without executing it
   double gpu_ms() const;  // GPUEndTime - GPUStartTime after wait()
   void* encoder();        // id<MTLComputeCommandEncoder>
   void* cmdbuf();         // id<MTLCommandBuffer>

@@ -4,13 +4,16 @@
   MACSEEK_MODEL      full path to split 00001 (wins if set)
   MACSEEK_MODEL_DIR  directory holding *-00001-of-*.gguf
   otherwise checks the Hugging Face hub cache ($HF_HUB_CACHE, $HF_HOME/hub, ~/.cache/huggingface/hub)
-  and ~/.omlx/models for AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF, then Unsloth 1017 UD-IQ1_S.
+  and ~/.omlx/models for unsloth/DeepSeek-V4.1-Flash-1214-GGUF,
+  AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF, then Unsloth 1017 UD-IQ1_S.
 
 Run it directly to print the resolved path (used by the shell tools).
 """
 import glob
 import os
 
+REPO_UNSLOTH_1214 = "models--unsloth--DeepSeek-V4.1-Flash-1214-GGUF"
+SUBS_UNSLOTH_1214 = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS")
 REPO_1214 = "models--AtomicChat--DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
 SUBS_1214 = ("IQ2_XXS-Engram-Q3_K", "IQ2_XS-Engram-Q2_K", "IQ2_XS", "Q2_K-Fast")
 REPO_1017 = "models--unsloth--DeepSeek-V4.1-Flash-1017-GGUF"
@@ -45,6 +48,16 @@ def default_model():
     if os.environ.get("MACSEEK_MODEL_DIR"):
         return find_split1(os.environ["MACSEEK_MODEL_DIR"]) or os.path.join(os.environ["MACSEEK_MODEL_DIR"], SPLIT1_1017)
     hub = hf_hub_dir()
+    for snap in sorted(glob.glob(os.path.join(hub, REPO_UNSLOTH_1214, "snapshots", "*"))):
+        for sub in SUBS_UNSLOTH_1214:
+            f = find_split1(os.path.join(snap, sub))
+            if f:
+                return f
+    omlx_unsloth_1214 = os.path.expanduser("~/.omlx/models/unsloth/DeepSeek-V4.1-Flash-1214-GGUF")
+    for sub in SUBS_UNSLOTH_1214:
+        f = find_split1(os.path.join(omlx_unsloth_1214, sub))
+        if f:
+            return f
     for snap in sorted(glob.glob(os.path.join(hub, REPO_1214, "snapshots", "*"))):
         for sub in SUBS_1214:
             f = find_split1(os.path.join(snap, sub))

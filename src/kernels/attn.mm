@@ -182,8 +182,9 @@ void reset(State& s) {
 static const Buffer& tab_of(const State& s, int L) { return ratio_of(L) ? s.rope_yarn : s.rope_plain; }
 
 void encode_kv_window(Enc& e, State& s, int L, const Buffer& kv, const Buffer& norm_w, int start, int n) {
+  static void* p_kv = Device::get().pipeline("attn_kv_window");
   KvArgs a{start, n, n == 1 ? 1 : 0, s.opt.actq ? 1 : 0};
-  e.set_pipeline("attn_kv_window");
+  e.set_pipeline(p_kv);
   e.set_buffer(0, kv); e.set_buffer(1, norm_w); e.set_buffer(2, tab_of(s, L));
   e.set_buffer(3, n == 1 ? s.win[L] : s.chunk_kv); e.set_value(4, a);
   e.dispatch_groups(n, 1, 1, 128);
@@ -195,8 +196,9 @@ static void compress_groups(Enc& e, State& s, int L, const LayerIO& io, int star
   const int j0 = start / r, j1 = (start + n) / r;
   wrote_state = false;
   if (j1 > j0) {
+    static void* p_comp = Device::get().pipeline("attn_compress");
     CompArgs a{start, n, r, j0, s.opt.actq ? 1 : 0};
-    e.set_pipeline("attn_compress");
+    e.set_pipeline(p_comp);
     e.set_buffer(0, io.c_kv); e.set_buffer(1, r > 1 ? io.c_gate : io.c_kv); e.set_buffer(2, s.cst[sl]);
     e.set_buffer(3, io.c_norm); e.set_buffer(4, io.idx_wk); e.set_buffer(5, io.idx_knorm); e.set_buffer(6, s.rope_yarn);
     e.set_buffer(7, s.ckv[sl]); e.set_buffer(8, s.ikey[sl]); e.set_value(9, a);
@@ -205,8 +207,9 @@ static void compress_groups(Enc& e, State& s, int L, const LayerIO& io, int star
   const int first = std::max(start, j1 * r);  // trailing tokens of an incomplete group
   if (r > 1 && first < start + n) {
     if (j1 > j0) e.barrier();  // the group kernel may still read the state slots
+    static void* p_cst = Device::get().pipeline("attn_compress_state");
     StateArgs a{start, first, r};
-    e.set_pipeline("attn_compress_state");
+    e.set_pipeline(p_cst);
     e.set_buffer(0, io.c_kv); e.set_buffer(1, io.c_gate); e.set_buffer(2, s.cst[sl]); e.set_value(3, a);
     e.dispatch_groups(start + n - first, 1, 1, 128);
     wrote_state = true;
@@ -226,9 +229,13 @@ void encode_index_decode(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   const int nblocks = (len + kCandBS - 1) / kCandBS;
   const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
   if (s.opt.dec_fast_index && nvirt > 0) {
+    static void* p_dec2_l = Device::get().pipeline("attn_idx_score_dec2_list");
+    static void* p_dec2 = Device::get().pipeline("attn_idx_score_dec2");
+    static void* p_comp = Device::get().pipeline("attn_topk_compact");
+    static void* p_fin = Device::get().pipeline("attn_topk_final");
     const int tpt = lm ? 4 : 16, tiles = (nvirt + 63) / 64;
     IdxDec2Args a{pos, len, nvirt, s.opt.actq ? 1 : 0, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad};
-    e.set_pipeline(lm ? "attn_idx_score_dec2_list" : "attn_idx_score_dec2");
+    e.set_pipeline(lm ? p_dec2_l : p_dec2);
     e.set_buffer(0, iq); e.set_buffer(1, iw); e.set_buffer(2, tab_of(s, L)); e.set_buffer(3, s.ikey[sl]);
     e.set_buffer(4, s.dec_scores);
     if (lm) e.set_buffer(5, s.cand_list); else e.set_buffer(5, s.dec_bscores);
@@ -239,7 +246,7 @@ void encode_index_decode(Enc& e, State& s, int L, const Buffer& iq, const Buffer
     const int per_tg = 4096;
     auto compact = [&](int p, const Buffer& sc, int n, int k) {
       CompactArgs c{n, k, s.opt.dec_cand_cap, per_tg};
-      e.set_pipeline("attn_topk_compact");
+      e.set_pipeline(p_comp);
       e.set_buffer(0, sc); e.set_buffer(1, s.dec_hist.sub((size_t)p * 4096 * 4, 4096 * 4));
       e.set_buffer(2, s.dec_ctl.sub((size_t)p * 16, 16)); e.set_buffer(3, s.dec_sel.sub((size_t)p * 2048 * 4, 2048 * 4));
       e.set_buffer(4, s.dec_cand.sub((size_t)p * s.opt.dec_cand_cap * 8, (size_t)s.opt.dec_cand_cap * 8)); e.set_value(5, c);
@@ -247,7 +254,7 @@ void encode_index_decode(Enc& e, State& s, int L, const Buffer& iq, const Buffer
     };
     auto fin = [&](int p, const Buffer& sc, int n, int k, const Buffer& out) {
       FinalArgs f{n, k, (p == 0 && lm) ? 1 : 0};
-      e.set_pipeline("attn_topk_final");
+      e.set_pipeline(p_fin);
       e.set_buffer(0, sc); e.set_buffer(1, s.dec_hist.sub((size_t)p * 4096 * 4, 4096 * 4));
       e.set_buffer(2, s.dec_ctl.sub((size_t)p * 16, 16)); e.set_buffer(3, s.dec_sel.sub((size_t)p * 2048 * 4, 2048 * 4));
       e.set_buffer(4, s.dec_cand.sub((size_t)p * s.opt.dec_cand_cap * 8, (size_t)s.opt.dec_cand_cap * 8));
@@ -423,12 +430,17 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
   const int R = kWin + ntop;
   const Buffer& ckv = r ? s.ckv[src_slot(kv_source_of(L))] : s.win[L];
   if (n == 1 && !(s.opt.dec_mpp && s.pfQ)) {
+    static void* p_sp_h8 = Device::get().pipeline("attn_sparse_h8");
+    static void* p_sp_h16 = Device::get().pipeline("attn_sparse_h16");
+    static void* p_sp_lc8 = Device::get().pipeline("attn_sparse_lc_h8");
+    static void* p_sp_lc16 = Device::get().pipeline("attn_sparse_lc_h16");
+    static void* p_comb = Device::get().pipeline("attn_sparse_combine");
     const int rps = std::max(16, s.opt.dec_rows_split / 16 * 16);
     const int splits = (R + rps - 1) / rps;
     SparseArgs a{start, 1, start + 1, ntop, splits, rps, 1.0f / std::sqrt((float)kD)};
     const int hg = s.opt.dec_heads_tg == 16 ? 16 : 8;
     const bool lc = fused_combine && splits > 1;
-    e.set_pipeline(lc ? (hg == 16 ? "attn_sparse_lc_h16" : "attn_sparse_lc_h8") : (hg == 16 ? "attn_sparse_h16" : "attn_sparse_h8"));
+    e.set_pipeline(lc ? (hg == 16 ? p_sp_lc16 : p_sp_lc8) : (hg == 16 ? p_sp_h16 : p_sp_h8));
     e.set_buffer(0, q); e.set_buffer(1, s.win[L]); e.set_buffer(2, s.win[L]); e.set_buffer(3, ckv);
     e.set_buffer(4, s.topk); e.set_buffer(5, sinks); e.set_buffer(6, tab_of(s, L)); e.set_buffer(7, out);
     e.set_buffer(8, s.part); e.set_buffer(9, s.ml); e.set_value(10, a);
@@ -438,7 +450,7 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
     if (lc) { e.barrier(); return; }
     e.barrier();
     CombArgs c{start, splits};
-    e.set_pipeline("attn_sparse_combine");
+    e.set_pipeline(p_comb);
     e.set_buffer(0, s.part); e.set_buffer(1, s.ml); e.set_buffer(2, sinks); e.set_buffer(3, tab_of(s, L));
     e.set_buffer(4, out); e.set_value(5, c);
     e.dispatch_groups(kH, 1, 1, 128);

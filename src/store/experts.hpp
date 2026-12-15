@@ -173,7 +173,8 @@ class ExpertCache {
   ExpertLease ensure(int layer, const int* ids, int n);
   ExpertLease ensure(int layer, const std::vector<int>& ids) { return ensure(layer, ids.data(), (int)ids.size()); }
   // Prefetch: low-priority loads for absent experts (skipped if no evictable slot). Returns number issued.
-  int prefetch(int layer, const int* ids, int n);
+  // If max_issue > 0, stops after issuing at most max_issue new SSD reads (already-resident experts don't count).
+  int prefetch(int layer, const int* ids, int n, int max_issue = 0);
   // Pin/unpin: pinned slots are never evicted (pin loads absent experts at low priority). Returns slots pinned.
   int pin(int layer, const int* ids, int n);
   void unpin(int layer, const int* ids, int n);

@@ -457,11 +457,12 @@ ExpertLease ExpertCache::ensure(int layer, const int* ids, int n) {
   return lease;
 }
 
-int ExpertCache::prefetch(int layer, const int* ids, int n) {
+int ExpertCache::prefetch(int layer, const int* ids, int n, int max_issue) {
   std::unique_lock<std::mutex> lk(mu_);
   int issued = 0;
   const int cls = layer_class_[layer];
   for (int i = 0; i < n; i++) {
+    if (max_issue > 0 && issued >= max_issue) break;
     uint32_t k = key(layer, ids[i]);
     if (map_[k] >= 0) continue;
     int s = take_slot_locked(cls, false, lk);

@@ -259,7 +259,15 @@ void Enc::barrier() {
   g_enc_dirty = false;
 }
 void Enc::use_resources(const std::vector<Buffer>& bufs) {
+  id<MTLResource> stack[16];
+  size_t n = 0;
+  if (bufs.size() <= 16) {
+    for (auto& b : bufs) if (b.buf) stack[n++] = (__bridge id<MTLBuffer>)b.buf;
+    if (n) [p->ce useResources:stack count:n usage:MTLResourceUsageRead];
+    return;
+  }
   std::vector<id<MTLResource>> r;
+  r.reserve(bufs.size());
   for (auto& b : bufs) if (b.buf) r.push_back((__bridge id<MTLBuffer>)b.buf);
   if (!r.empty()) [p->ce useResources:r.data() count:r.size() usage:MTLResourceUsageRead];
 }
@@ -268,6 +276,7 @@ void Enc::begin_encoder() {
   if (!p->ce) { p->ce = [p->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; enc_stats().encoders++; g_enc_dirty = false; }
 }
 void Enc::commit() { if (!p->committed) { end_encoder(); [p->cb commit]; p->committed = true; } }
+void Enc::discard() { if (!p->committed) { end_encoder(); p->committed = true; p->waited = true; } }
 void Enc::wait() {
   commit();
   if (!p->waited) {

@@ -134,13 +134,17 @@ kernel void q_moe_down_r(device const float* h [[buffer(0)]], device float* y [[
   constexpr ushort BPI = 32 / QR::LPB;
   const ushort sub = lane % QR::LPB, slot = lane / QR::LPB;
   const uint nb = a.inter / QR::QK, nu = nb * a.n_routed;
-  for (uint u = kk * BPI + slot; u < nu; u += ks * BPI) {
-    const uint e = u / nb, ib = u - e * nb;
+  const uint step = ks * BPI;
+  uint u = kk * BPI + slot;
+  uint e = u / nb, ib = u - e * nb;
+  for (; u < nu; u += step) {
     device const uchar* D = q_pick6(e, d0, d1, d2, d3, d4, d5);
     float4 xr[QR::X4];
     QR::load_x(h + e * a.inter + ib * QR::QK, sub, xr);
     for (int r = 0; r < NR; r++)
       acc[r] += QR::dot(D + (ulong)min(row0 + r, a.dim - 1) * a.rb_d_r + ib * QR::BB, sub, xr);
+    ib += step;
+    if (ib >= nb) { ib -= nb; e++; }
   }
   q_down_epilogue<NR>(acc, row0, a.dim, y, red, rs, kk, ks, lane);
 }
@@ -176,13 +180,17 @@ kernel void q_moe_down_t_r(device const float* h [[buffer(0)]], device float* y 
   constexpr ushort BPI = 32 / QR::LPB;
   const ushort sub = lane % QR::LPB, slot = lane / QR::LPB;
   const uint nb = a.inter / QR::QK, nu = nb * a.n_routed;
-  for (uint u = kk * BPI + slot; u < nu; u += ks * BPI) {
-    const uint e = u / nb, ib = u - e * nb;
+  const uint step = ks * BPI;
+  uint u = kk * BPI + slot;
+  uint e = u / nb, ib = u - e * nb;
+  for (; u < nu; u += step) {
     device const uchar* D = tbl[e].d;
     float4 xr[QR::X4];
     QR::load_x(h + e * a.inter + ib * QR::QK, sub, xr);
     for (int r = 0; r < NR; r++)
       acc[r] += QR::dot(D + (ulong)min(row0 + r, a.dim - 1) * a.rb_d_r + ib * QR::BB, sub, xr);
+    ib += step;
+    if (ib >= nb) { ib -= nb; e++; }
   }
   q_down_epilogue<NR>(acc, row0, a.dim, y, red, rs, kk, ks, lane);
 }

@@ -114,6 +114,7 @@ void dec_bg_flush(Enc& e, DecCtx& c, int upto_engram);  // encode all remaining 
 void encode_dec_prologue(Enc& e, DecCtx& c, const Buffer& erow);
 // Prepare engram rows -> edeq -> engram_kv for engram layer index s (0 or 1), used when engram fetch overlaps layer 0.
 void encode_dec_engram_prepare(Enc& e, DecCtx& c, const Buffer& erow, int s);
+void encode_dec_engram_prepare_both(Enc& e, DecCtx& c, const Buffer& erow);
 // Attention side of layer l for the token at position pos (ends after the router; sub zeroed for the MoE).
 void encode_dec_attn_side(Enc& e, DecCtx& c, int l, int pos);
 // MoE of layer l, table variant: routed experts read from `table` ([6][3] device addresses, CPU-filled after rdy).

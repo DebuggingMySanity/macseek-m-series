@@ -42,6 +42,7 @@ int gpu_lpb(QType t) {
   switch (t) {
     case QType::F32: case QType::F16: case QType::BF16: return 32;
     case QType::Q8_0: return 4;
+    case QType::IQ1_S: case QType::IQ2_XXS: return 8;
     default: return 16;
   }
 }
@@ -94,8 +95,15 @@ void encode_matvec(Enc& e, QType t, const Buffer& W, int rows, int cols, const B
   }
   QMvArgs args{(uint32_t)rows, (uint32_t)cols, (uint32_t)row_bytes(t, cols), (uint32_t)(rows / groups),
                (uint32_t)cols, accumulate ? 1u : 0u, (uint32_t)a.ks, 1, (uint32_t)cols, (uint32_t)rows};
-  std::string fn = std::string("q_mv_") + kn + "_r" + std::to_string(a.nr);
-  e.set_pipeline(fn.c_str());
+  static void* pso_mv[40][5] = {};
+  const int ti = (int)t, ni = a.nr <= 4 ? a.nr : 0;
+  void* pso = (ti >= 0 && ti < 40 && ni > 0) ? pso_mv[ti][ni] : nullptr;
+  if (!pso) {
+    std::string fn = std::string("q_mv_") + kn + "_r" + std::to_string(a.nr);
+    pso = Device::get().pipeline(fn);
+    if (ti >= 0 && ti < 40 && ni > 0) pso_mv[ti][ni] = pso;
+  }
+  e.set_pipeline(pso);
   e.set_buffer(0, W); e.set_buffer(1, x); e.set_buffer(2, y);
   e.set_value(3, args);
   const int rows_per_tg = a.nr * a.rsg;
@@ -295,6 +303,9 @@ void encode_moe_decode(Enc& e, const MoeDecodeArgs& a) {
   static const long env_gu_nr = env_int("MACSEEK_MOE_GU_NR", 2), env_gu_ks = env_int("MACSEEK_MOE_GU_KS", 1),
                     env_gu_rsg = env_int("MACSEEK_MOE_GU_RSG", 4), env_d_nr = env_int("MACSEEK_MOE_D_NR", 4),
                     env_d_ks = env_int("MACSEEK_MOE_D_KS", 1), env_d_rsg = env_int("MACSEEK_MOE_D_RSG", 2);
+  static const long env_sgu_nr = env_int("MACSEEK_MOE_SGU_NR", 1), env_sgu_ks = env_int("MACSEEK_MOE_SGU_KS", 4),
+                    env_sgu_rsg = env_int("MACSEEK_MOE_SGU_RSG", 2), env_sd_nr = env_int("MACSEEK_MOE_SD_NR", 2),
+                    env_sd_ks = env_int("MACSEEK_MOE_SD_KS", 4), env_sd_rsg = env_int("MACSEEK_MOE_SD_RSG", 2);
   QMoeArgs args{(uint32_t)a.n_routed, a.has_shared ? 1u : 0u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
                 (uint32_t)row_bytes(a.t_shared, kExpertDim), (uint32_t)row_bytes(a.t_shared, kExpertInter), 1, 0};
@@ -362,6 +373,9 @@ void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& 
   static const long env_gu_nr = env_int("MACSEEK_MOE_GU_NR", 2), env_gu_ks = env_int("MACSEEK_MOE_GU_KS", 1),
                     env_gu_rsg = env_int("MACSEEK_MOE_GU_RSG", 4), env_d_nr = env_int("MACSEEK_MOE_D_NR", 4),
                     env_d_ks = env_int("MACSEEK_MOE_D_KS", 1), env_d_rsg = env_int("MACSEEK_MOE_D_RSG", 2);
+  static const long env_sgu_nr = env_int("MACSEEK_MOE_SGU_NR", 1), env_sgu_ks = env_int("MACSEEK_MOE_SGU_KS", 4),
+                    env_sgu_rsg = env_int("MACSEEK_MOE_SGU_RSG", 2), env_sd_nr = env_int("MACSEEK_MOE_SD_NR", 2),
+                    env_sd_ks = env_int("MACSEEK_MOE_SD_KS", 4), env_sd_rsg = env_int("MACSEEK_MOE_SD_RSG", 2);
   const bool gu_r = a.n_routed > 0 && (part == MoePart::All || part == MoePart::AfterSharedGu || part == MoePart::Routed);
   const bool gu_s = a.has_shared && (part == MoePart::All || part == MoePart::SharedGu || part == MoePart::Shared);
   const bool d_r = gu_r;
@@ -375,26 +389,38 @@ void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& 
   QMoeArgs args{(uint32_t)a.n_routed, d_s ? 1u : 0u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
                 (uint32_t)row_bytes(a.t_shared, kExpertDim), (uint32_t)row_bytes(a.t_shared, kExpertInter), 1, 0};
+  auto moe_pso = [](void* (&cache)[40][5], QType t, int nr, const char* prefix, const char* tn) -> void* {
+    const int ti = (int)t, ni = nr <= 4 ? nr : 0;
+    if (ti >= 0 && ti < 40 && ni > 0 && cache[ti][ni]) return cache[ti][ni];
+    void* p = Device::get().pipeline(std::string(prefix) + tn + "_r" + std::to_string(nr));
+    if (ti >= 0 && ti < 40 && ni > 0) cache[ti][ni] = p;
+    return p;
+  };
+  static void* pso_gu_tr[40][5] = {}, *pso_gu_s[40][5] = {}, *pso_dn_tr[40][5] = {}, *pso_dn_s[40][5] = {};
   if (gu_r || gu_s) {
     const int nr = a.gu_nr ? a.gu_nr : (int)env_gu_nr, ks = (int)env_gu_ks, rsg = a.gu_rsg ? a.gu_rsg : (int)env_gu_rsg;
     const int rows_per_tg = nr * rsg;
     args.ksplit = ks;
     args.tiles = (kExpertInter + rows_per_tg - 1) / rows_per_tg;
     if (gu_r) {
-      std::string fn = std::string("q_moe_gu_t_r_") + r_gu + "_r" + std::to_string(nr);
-      e.set_pipeline(fn.c_str());
+      e.set_pipeline(moe_pso(pso_gu_tr, a.t_gate_up, nr, "q_moe_gu_t_r_", r_gu));
       e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
       e.set_buffer(3, a.weights); e.set_buffer(4, table);
       e.set_threadgroup_memory(0, sizeof(float) * rows_per_tg * 2 * ks);
       e.dispatch_groups(args.tiles * a.n_routed, 1, 1, 32 * rsg * ks);
     }
     if (gu_s) {
-      std::string fn = std::string("q_moe_gu_s_") + s_n + "_r" + std::to_string(nr);
-      e.set_pipeline(fn.c_str());
-      e.set_buffer(0, a.x); e.set_buffer(1, h_s); e.set_value(2, args);
+      const int snr = env_sgu_nr ? (int)env_sgu_nr : nr, sks = env_sgu_ks ? (int)env_sgu_ks : ks,
+                srsg = env_sgu_rsg ? (int)env_sgu_rsg : rsg;
+      const int srpt = snr * srsg;
+      QMoeArgs sargs = args;
+      sargs.ksplit = sks;
+      sargs.tiles = (kExpertInter + srpt - 1) / srpt;
+      e.set_pipeline(moe_pso(pso_gu_s, a.t_shared, snr, "q_moe_gu_s_", s_n));
+      e.set_buffer(0, a.x); e.set_buffer(1, h_s); e.set_value(2, sargs);
       e.set_buffer(3, a.shared.gate); e.set_buffer(4, a.shared.up);
-      e.set_threadgroup_memory(0, sizeof(float) * rows_per_tg * 2 * ks);
-      e.dispatch_groups(args.tiles, 1, 1, 32 * rsg * ks);
+      e.set_threadgroup_memory(0, sizeof(float) * srpt * 2 * sks);
+      e.dispatch_groups(sargs.tiles, 1, 1, 32 * srsg * sks);
     }
   }
   if (!d_r && !d_s) return;
@@ -404,8 +430,7 @@ void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& 
     const int rows_per_tg = nr * rsg;
     args.ksplit = ks;
     if (d_r) {
-      std::string fn = std::string("q_moe_down_t_r_") + r_d + "_r" + std::to_string(nr);
-      e.set_pipeline(fn.c_str());
+      e.set_pipeline(moe_pso(pso_dn_tr, a.t_down, nr, "q_moe_down_t_r_", r_d));
       e.set_buffer(0, a.scratch); e.set_buffer(1, a.y); e.set_value(2, args);
       e.set_buffer(4, table);
       e.set_threadgroup_memory(0, sizeof(float) * rows_per_tg * ks);
@@ -413,12 +438,16 @@ void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& 
     }
     if (d_s) {
       if (d_r) e.barrier();
-      std::string fn = std::string("q_moe_down_s_") + s_n + "_r" + std::to_string(nr);
-      e.set_pipeline(fn.c_str());
-      e.set_buffer(0, h_s); e.set_buffer(1, a.y); e.set_value(2, args);
+      const int snr = env_sd_nr ? (int)env_sd_nr : nr, sks = env_sd_ks ? (int)env_sd_ks : ks,
+                srsg = env_sd_rsg ? (int)env_sd_rsg : rsg;
+      const int srpt = snr * srsg;
+      QMoeArgs sargs = args;
+      sargs.ksplit = sks;
+      e.set_pipeline(moe_pso(pso_dn_s, a.t_shared, snr, "q_moe_down_s_", s_n));
+      e.set_buffer(0, h_s); e.set_buffer(1, a.y); e.set_value(2, sargs);
       e.set_buffer(3, a.shared.down);
-      e.set_threadgroup_memory(0, sizeof(float) * rows_per_tg * ks);
-      e.dispatch_groups((kExpertDim + rows_per_tg - 1) / rows_per_tg, 1, 1, 32 * rsg * ks);
+      e.set_threadgroup_memory(0, sizeof(float) * srpt * sks);
+      e.dispatch_groups((kExpertDim + srpt - 1) / srpt, 1, 1, 32 * srsg * sks);
     }
   }
 }

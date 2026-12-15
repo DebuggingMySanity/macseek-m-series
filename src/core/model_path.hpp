@@ -3,7 +3,8 @@
 //   MACSEEK_MODEL      direct path to split 1 (handled by Gguf::default_model_path)
 //   MACSEEK_MODEL_DIR  directory holding *-00001-of-*.gguf (or a single .gguf)
 //   otherwise the Hugging Face hub cache: $HF_HUB_CACHE, else $HF_HOME/hub, else ~/.cache/huggingface/hub,
-//   checking AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF (IQ2_XXS-Engram-Q3_K, IQ2_XS-Engram-Q2_K, IQ2_XS)
+//   and ~/.omlx/models, checking unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS),
+//   AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF (IQ2_XXS-Engram-Q3_K, IQ2_XS-Engram-Q2_K, IQ2_XS),
 //   and unsloth/DeepSeek-V4.1-Flash-1017-GGUF (UD-IQ1_S).
 #include <dirent.h>
 #include <sys/stat.h>
@@ -50,7 +51,30 @@ inline std::string default_model_split1() {
     return f.empty() ? std::string(e) + "/" + kModelSplit1 : f;
   }
   const std::string hub = hf_hub_dir();
-  // 1) AtomicChat 1214 GSQ-RCO snapshots (HF hub cache, then ~/.omlx/models)
+  const char* home = getenv("HOME");
+  // 1) Unsloth 1214 snapshots (HF hub cache, then ~/.omlx/models)
+  static const char* kUnsloth1214Subs[] = {"UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS"};
+  {
+    const std::string snaps = hub + "/models--unsloth--DeepSeek-V4.1-Flash-1214-GGUF/snapshots/";
+    if (DIR* dir = opendir(snaps.c_str())) {
+      while (dirent* ent = readdir(dir)) {
+        if (ent->d_name[0] == '.') continue;
+        for (const char* sub : kUnsloth1214Subs) {
+          std::string f = find_split1_in_dir(snaps + ent->d_name + "/" + sub);
+          if (!f.empty()) { closedir(dir); return f; }
+        }
+      }
+      closedir(dir);
+    }
+    if (home && *home) {
+      const std::string omlx = std::string(home) + "/.omlx/models/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/";
+      for (const char* sub : kUnsloth1214Subs) {
+        std::string f = find_split1_in_dir(omlx + sub);
+        if (!f.empty()) return f;
+      }
+    }
+  }
+  // 2) AtomicChat 1214 GSQ-RCO snapshots (HF hub cache, then ~/.omlx/models)
   static const char* kSubs[] = {"IQ2_XXS-Engram-Q3_K", "IQ2_XS-Engram-Q2_K", "IQ2_XS", "Q2_K-Fast"};
   {
     const std::string snaps = hub + "/models--AtomicChat--DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/snapshots/";
@@ -64,7 +88,6 @@ inline std::string default_model_split1() {
       }
       closedir(dir);
     }
-    const char* home = getenv("HOME");
     if (home && *home) {
       const std::string omlx = std::string(home) + "/.omlx/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/";
       for (const char* sub : kSubs) {
@@ -73,7 +96,7 @@ inline std::string default_model_split1() {
       }
     }
   }
-  // 2) Unsloth 1017 UD-IQ1_S (pinned snapshot first, then any snapshot)
+  // 3) Unsloth 1017 UD-IQ1_S (pinned snapshot first, then any snapshot)
   const std::string snaps = hub + "/models--unsloth--DeepSeek-V4.1-Flash-1017-GGUF/snapshots/";
   const std::string pinned = snaps + "8a6ec9cf118e785a362ea94ee123c61c70553be6/UD-IQ1_S";
   if (std::string f = find_split1_in_dir(pinned); !f.empty()) return f;

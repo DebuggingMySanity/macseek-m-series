@@ -15,12 +15,13 @@ DecOptions DecOptions::from_env() {
   DecOptions o;
   o.fuse = env_int("MACSEEK_DEC_FUSE", 0) != 0;
   const long f = o.fuse ? 1 : 0;
-  o.reorder = env_int("MACSEEK_DEC_REORDER", f) != 0;
+  // Reorder, fused sparse-attn combine, and hc_splits=2 are bit-identical wins; sgu_router and engram_bg stay opt-in.
+  o.reorder = env_int("MACSEEK_DEC_REORDER", 1) != 0;
   o.norm_qb = env_int("MACSEEK_DEC_NORMQB", 0) != 0;
-  o.attn_comb = env_int("MACSEEK_DEC_COMBINE", f) != 0;
+  o.attn_comb = env_int("MACSEEK_DEC_COMBINE", 1) != 0;
   o.sgu_router = (int)env_int("MACSEEK_DEC_SGU_ROUTER", f);
   o.engram_bg = (int)env_int("MACSEEK_DEC_ENGRAM_BG", o.fuse ? 2 : 0);
-  o.hc_splits = (int)env_int("MACSEEK_DEC_HC_SPLIT", o.fuse ? 2 : 1);
+  o.hc_splits = (int)env_int("MACSEEK_DEC_HC_SPLIT", 2);
   o.moe_gu_nr = (int)env_int("MACSEEK_DEC_MOE_GU_NR", 0); o.moe_gu_rsg = (int)env_int("MACSEEK_DEC_MOE_GU_RSG", 0);
   o.moe_d_nr = (int)env_int("MACSEEK_DEC_MOE_D_NR", 0); o.moe_d_rsg = (int)env_int("MACSEEK_DEC_MOE_D_RSG", 0);
   o.actq_out = env_int("MACSEEK_ACTQ_OUT", env_int("MACSEEK_ACTQ", 0)) != 0;
@@ -41,9 +42,10 @@ void matvec(Enc& e, const W& w, const Buffer& x, const Buffer& y) {
 }
 
 void fill0(Enc& e, const Buffer& y, size_t nfloats) {
+  static void* p_fill = Device::get().pipeline("m_fill");
   uint32_t n4 = (uint32_t)(nfloats / 4);
   float v = 0.f;
-  e.set_pipeline("m_fill"); e.set_buffer(0, y); e.set_value(1, v); e.set_value(2, n4);
+  e.set_pipeline(p_fill); e.set_buffer(0, y); e.set_value(1, v); e.set_value(2, n4);
   e.dispatch_threads(n4, 1, 1, 256);
 }
 
@@ -68,11 +70,12 @@ bool slot_on(const DecCtx& c, int l, int slot) {
   }
   return false;
 }
-int bg_slots_before(const DecCtx& c, int layer) {
+int bg_slots_between(const DecCtx& c, int l0, int l1) {
   int n = 0;
-  for (int l = 0; l < layer; l++) for (int k = 0; k < kSlots; k++) n += slot_on(c, l, k);
+  for (int l = l0; l < l1; l++) for (int k = 0; k < kSlots; k++) n += slot_on(c, l, k);
   return n;
 }
+int bg_slots_before(const DecCtx& c, int layer) { return bg_slots_between(c, 0, layer); }
 void bg_chunk(Enc& e, DecCtx& c, int s, int k) {
   const W& w = (*c.L)[c.cfg->engram_layers[s]].engram_kv;
   const q::MvCfg mc = q::matvec_cfg(w.t, w.rows, w.cols);
@@ -113,9 +116,36 @@ void encode_dec_engram_prepare(Enc& e, DecCtx& c, const Buffer& erow, int s) {
   const Config& cfg = *c.cfg;
   const size_t span = 24 * (size_t)c.engram_row_bytes;
   const int l = cfg.engram_layers[s];
-  arch::encode_engram_rows(e, c.engram_type, erow.sub((size_t)s * span, span), c.engram_row_bytes, c.B.edeq, 24);
+  arch::encode_engram_rows(e, c.engram_type, erow.sub((size_t)s * span, span), c.engram_row_bytes,
+                           c.B.edeq.sub((size_t)s * 6144 * 4, 6144 * 4), 24);
   bar(e, c);
-  matvec(e, (*c.L)[l].engram_kv, c.B.edeq, c.B.ekv[s]);
+  matvec(e, (*c.L)[l].engram_kv, c.B.edeq.sub((size_t)s * 6144 * 4, 6144 * 4), c.B.ekv[s]);
+  bar(e, c);
+}
+
+void encode_dec_engram_prepare_both(Enc& e, DecCtx& c, const Buffer& erow) {
+  if (sk(c, kSkipEngram)) return;
+  const Config& cfg = *c.cfg;
+  const size_t span = 24 * (size_t)c.engram_row_bytes;
+  for (int s = 0; s < 2; s++)
+    arch::encode_engram_rows(e, c.engram_type, erow.sub((size_t)s * span, span), c.engram_row_bytes,
+                             c.B.edeq.sub((size_t)s * 6144 * 4, 6144 * 4), 24);
+  bar(e, c);
+  if (c.o.engram_bg > 0) {
+    // Layer 0 already ran; compute engram_layers[0] now and hide engram_layers[1] across layers [l0..l1).
+    c.bg[0].next = 0; c.bg[0].chunks = 0;
+    c.bg[1].next = 0;
+    c.bg[1].chunks = (cfg.engram_layers[1] > cfg.engram_layers[0])
+                         ? std::max(1, bg_slots_between(c, cfg.engram_layers[0], cfg.engram_layers[1]))
+                         : 0;
+    matvec(e, (*c.L)[cfg.engram_layers[0]].engram_kv, c.B.edeq.sub(0, 6144 * 4), c.B.ekv[0]);
+    if (c.bg[1].chunks == 0)
+      matvec(e, (*c.L)[cfg.engram_layers[1]].engram_kv, c.B.edeq.sub(6144 * 4, 6144 * 4), c.B.ekv[1]);
+    bar(e, c);
+    return;
+  }
+  for (int s = 0; s < 2; s++)
+    matvec(e, (*c.L)[cfg.engram_layers[s]].engram_kv, c.B.edeq.sub((size_t)s * 6144 * 4, 6144 * 4), c.B.ekv[s]);
   bar(e, c);
 }
 
