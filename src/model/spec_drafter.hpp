@@ -31,6 +31,7 @@ class SpecDrafter {
     bool use_bigram = true;  // enable Tier 4 bigram fallback
     bool use_resync = true;  // enable Tier 5 near-copy resync cursor
     bool use_byte = true;    // enable Tier 6 tokenizer-aware byte/indent suffix matcher
+    bool use_rare = true;    // enable Tier 7 IDF rare-token 1-occurrence PPM continuation
     bool adaptive = true;    // enable live cost-model DP & per-tier calibration
   };
 
@@ -41,6 +42,7 @@ class SpecDrafter {
     head3_.assign(kSufSize, -1);
     tri_.assign(kTriSize, Top4Entry{});
     bi_.assign(kBiSize, Top4Entry{});
+    uni_cnt_.assign(kUniSize, 0);
     if (tok_ && o_.use_byte) head_b6_.assign(kByteSize, -1);
     reset_stats();
   }
@@ -64,22 +66,24 @@ class SpecDrafter {
     if (!head_b6_.empty()) std::fill(head_b6_.begin(), head_b6_.end(), -1);
     std::fill(tri_.begin(), tri_.end(), Top4Entry{});
     std::fill(bi_.begin(), bi_.end(), Top4Entry{});
+    std::fill(uni_cnt_.begin(), uni_cnt_.end(), 0);
     reset_stats();
   }
 
   void reset_stats() {
-    // Measured warm wall-time curves (ms/step @ 46 GiB M5 Pro with Two-Phase I/O + 384 KiB chunks + TG Virtual-ks):
+    // Measured warm wall-time curves (ms/step @ 45.5 GiB M5 Pro with Two-Phase I/O + 384 KiB chunks + TG Virtual-ks):
     const float hits[9]  = {0.f, 40.0f, 51.0f, 63.0f, 75.5f, 92.5f, 110.0f, 128.5f, 147.0f};
     const float miss[9]  = {0.f, 40.0f, 59.5f, 73.0f, 87.5f, 105.5f, 124.0f, 143.0f, 162.0f};
     for (int k = 0; k < 9; k++) { cost_hit_[k] = hits[k]; cost_miss_[k] = miss[k]; k_seen_[k] = 0; }
-    // Per-tier calibration priors: 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte
-    const float p_sum[kNumTiers] = {6.f, 6.f, 5.f, 5.f, 5.f, 5.f, 5.f};
-    const float h_sum[kNumTiers] = {6.f, 6.f, 4.0f, 4.2f, 2.8f, 3.8f, 4.0f};
+    // Per-tier calibration priors: 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte, 7=Rare-IDF
+    const float p_sum[kNumTiers] = {6.f, 6.f, 5.f, 5.f, 5.f, 5.f, 5.f, 5.f};
+    const float h_sum[kNumTiers] = {6.f, 6.f, 4.0f, 4.2f, 2.8f, 3.8f, 3.6f, 3.8f};
     for (int i = 0; i < kNumTiers; i++) {
       tier_props_[i] = tier_hits_[i] = 0;
       tier_pred_sum_[i] = p_sum[i];
       tier_hit_sum_[i] = h_sum[i];
     }
+    c2_cand_ = -1; c2_checks_ = 0; c2_hits_ = 0;
   }
 
   void mark_prompt_end() {
@@ -103,6 +107,8 @@ class SpecDrafter {
     const int pos = (int)hist_.size();
     hist_.push_back(tok);
     prev_occ_.push_back(-1);
+    const size_t ui = (size_t)(uint32_t)tok & (kUniSize - 1);
+    if (uni_cnt_[ui] < 65000u) uni_cnt_[ui]++;
     const bool forced = (margin >= 1.6f);
     const bool ambig = (margin >= 0.f && margin < 0.9f);
     const uint16_t w = online ? (forced ? 4u : ambig ? 1u : 2u) : 1u;
@@ -149,6 +155,7 @@ class SpecDrafter {
     if (out_p) out_p[0] = 1.0f;
     tier_used = 0;
     last_prop_pos_ = -1;
+    c2_cand_ = -1;
     const int N = (int)hist_.size();
     if (N < 2) return 1;
     const bool has_cur = (hist_.back() == cur_tok);
@@ -204,8 +211,10 @@ class SpecDrafter {
         cur = prev_occ_[cur];
       }
       if (n_votes > 0) {
-        int bi = 0;
+        int bi = 0, b2 = -1;
         for (int v = 1; v < n_votes; v++) if (vote_w[v] > vote_w[bi]) bi = v;
+        for (int v = 0; v < n_votes; v++) if (v != bi && (b2 < 0 || vote_w[v] > vote_w[b2])) b2 = v;
+        if (b2 >= 0) c2_cand_ = vote_tok[b2];
         best_pos = vote_pos[bi];
         best_L = vote_L[bi];
         best_walked = walked;
@@ -354,8 +363,12 @@ class SpecDrafter {
         if (o_.use_trigram && prev2 >= 0) {
           const uint64_t tkey = ((uint64_t)(uint32_t)prev2 << 32) | (uint32_t)prev1;
           const auto& e = tri_[mix64(tkey) & (kTriSize - 1)];
-          if (e.tag == (tkey ^ 0x9e3779b97f4a7c15ull) && e.total >= 2) {
+          if (e.tag == (tkey ^ 0x9e3779b97f4a7c15ull) && e.total >= 1) {
             int bi = best_slot(e);
+            if (max_len == 1 && c2_cand_ < 0 && bi >= 0) {
+              int b2 = second_slot(e, bi);
+              if (b2 >= 0) c2_cand_ = e.next[b2];
+            }
             if (bi >= 0 && e.cnt[bi] >= 2 && (float)e.cnt[bi] >= 0.60f * (float)e.total) {
               nxt = e.next[bi];
               float base_p = (float)e.cnt[bi] / ((float)e.total + 1.0f);
@@ -368,14 +381,27 @@ class SpecDrafter {
                 p_raw = base_p;
               }
               tr = 3;
+            } else if (o_.use_rare && bi >= 0 && e.cnt[bi] == e.total && e.ambig[bi] == 0) {
+              // Tier 7 (Rare-IDF trigram): unique 1-occurrence continuation after a rare identifier/noun token!
+              const uint16_t u1 = uni_cnt_[(size_t)(uint32_t)prev1 & (kUniSize - 1)];
+              const uint16_t u2 = uni_cnt_[(size_t)(uint32_t)prev2 & (kUniSize - 1)];
+              if ((u1 >= 1 && u1 <= 5) || (u2 >= 1 && u2 <= 3 && u1 <= 16)) {
+                nxt = e.next[bi];
+                p_raw = (u1 <= 2) ? 0.78f : 0.66f;
+                tr = 7;
+              }
             }
           }
         }
         if (tr == 0 && o_.use_bigram && prev1 >= 0) {
           const uint64_t bkey = (uint64_t)(uint32_t)prev1 + 1ull;
           const auto& e = bi_[mix64(bkey) & (kBiSize - 1)];
-          if (e.tag == bkey && e.total >= 4) {
+          if (e.tag == bkey && e.total >= 1) {
             int bi = best_slot(e);
+            if (max_len == 1 && c2_cand_ < 0 && bi >= 0) {
+              int b2 = second_slot(e, bi);
+              if (b2 >= 0) c2_cand_ = e.next[b2];
+            }
             if (bi >= 0 && e.cnt[bi] >= 4 && (float)e.cnt[bi] >= 0.72f * (float)e.total &&
                 (e.forced[bi] * 2 >= e.cnt[bi] || (e.ambig[bi] == 0 && e.cnt[bi] >= 8))) {
               nxt = e.next[bi];
@@ -383,6 +409,15 @@ class SpecDrafter {
               float fr = (float)e.forced[bi] / std::max(1.f, (float)e.cnt[bi]);
               p_raw = std::min(0.88f, base_p * (0.92f + 0.16f * fr));
               tr = 4;
+            } else if (o_.use_rare && bi >= 0 && e.cnt[bi] == e.total && e.ambig[bi] == 0) {
+              // Tier 7 (Rare-IDF bigram): deterministic compound/identifier completion (e.g. "postal" -> "_code")!
+              const uint16_t u1 = uni_cnt_[(size_t)(uint32_t)prev1 & (kUniSize - 1)];
+              const size_t plen = tok_ ? tok_->piece(prev1, false).size() : 4;
+              if (u1 >= 1 && u1 <= 4 && plen >= 4 && (e.total >= 2 || (u1 <= 2 && plen >= 5))) {
+                nxt = e.next[bi];
+                p_raw = (e.total >= 2) ? 0.76f : 0.62f;
+                tr = 7;
+              }
             }
           }
         }
@@ -466,17 +501,24 @@ class SpecDrafter {
     tier_hit_sum_[tier_used] = 0.92f * tier_hit_sum_[tier_used] + (float)hits;
   }
 
+  void record_c2_check(int32_t true_next) {
+    if (c2_cand_ >= 0) { c2_checks_++; if (true_next == c2_cand_) c2_hits_++; }
+  }
+  long c2_hits() const { return c2_hits_; }
+  long c2_checks() const { return c2_checks_; }
+
   long tier_props(int t) const { return (t >= 1 && t < kNumTiers) ? tier_props_[t] : 0; }
   long tier_hits(int t) const { return (t >= 1 && t < kNumTiers) ? tier_hits_[t] : 0; }
   float cost_ms(int k) const { return (k >= 1 && k <= 8) ? cost_hit_[k] : 0.f; }
   float cost_miss_ms(int k) const { return (k >= 1 && k <= 8) ? cost_miss_[k] : 0.f; }
 
  private:
-  static constexpr int kNumTiers = 7;           // 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte
+  static constexpr int kNumTiers = 8;           // 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte, 7=Rare-IDF
   static constexpr size_t kSufSize  = 1 << 18;  // 262K 3-gram heads
   static constexpr size_t kTriSize  = 1 << 18;  // 262K top-4 trigram buckets
   static constexpr size_t kBiSize   = 1 << 16;  // 65K top-4 bigram buckets
   static constexpr size_t kByteSize = 1 << 18;  // 262K 6-byte suffix heads
+  static constexpr size_t kUniSize  = 1 << 17;  // 131K unigram counts (covers 129K DeepSeek vocab with 0 collisions!)
 
   struct Top4Entry {
     uint64_t tag = 0;
@@ -556,6 +598,12 @@ class SpecDrafter {
     for (int i = 0; i < 4; i++) if (e.cnt[i] > bc) { bc = e.cnt[i]; bi = i; }
     return bi;
   }
+  static inline int second_slot(const Top4Entry& e, int best) {
+    int b2 = -1;
+    uint16_t bc = 0;
+    for (int i = 0; i < 4; i++) if (i != best && e.cnt[i] > bc) { bc = e.cnt[i]; b2 = i; }
+    return b2;
+  }
   float cal_factor(int tier) const {
     if (!o_.adaptive || tier < 1 || tier >= kNumTiers) return 1.0f;
     return std::clamp(tier_hit_sum_[tier] / std::max(tier_pred_sum_[tier], 1.0f), 0.35f, 1.35f);
@@ -571,11 +619,14 @@ class SpecDrafter {
   std::vector<int> head_b6_;
   std::vector<Top4Entry> tri_;
   std::vector<Top4Entry> bi_;
+  std::vector<uint16_t> uni_cnt_;
   int prompt_end_ = 0;
   int prompt_byte_end_ = 0;
   int cursor_pos_ = -1;
   int cursor_stale_ = 0;
   mutable int last_prop_pos_ = -1;
+  mutable int32_t c2_cand_ = -1;
+  long c2_checks_ = 0, c2_hits_ = 0;
   float cost_hit_[9] = {};
   float cost_miss_[9] = {};
   int k_seen_[9] = {};

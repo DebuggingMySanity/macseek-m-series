@@ -227,7 +227,11 @@ int cmd_bench(int argc, char** argv) {
         out_m[0] = m.last_margin();
         keep = 1;
       } else {
-        keep = m.verify_step(in_buf, k, out_buf, out_m);
+        float reach[8];
+        reach[0] = 1.0f;
+        for (int j = 1; j < k; j++) reach[j] = reach[j - 1] * pred_p[j];
+        keep = m.verify_step(in_buf, k, out_buf, out_m, reach);
+        if (keep == 1) drafter.record_c2_check(out_buf[0]);
         spec_steps++;
         drafts_prop += (k - 1);
         drafts_acc += (keep - 1);
@@ -249,13 +253,14 @@ int cmd_bench(int argc, char** argv) {
       vh = (vh ^ (uint32_t)gen[i]) * 1099511628211ull;
     }
     fprintf(stderr, "spec K=%d: %d/%d exact (hash %016llx vs %016llx) | %.3f tok/s (%.2f ms/tok, base %.3f tok/s, %.2fx) | "
-            "steps %d (spec %d) | drafts %ld/%ld (%.1f%%) | S4+ %ld/%ld S3 %ld/%ld Rs %ld/%ld By %ld/%ld Tri %ld/%ld Bi %ld/%ld | C[1,2,4,6]=%.1f,%.1f,%.1f,%.1f\n",
+            "steps %d (spec %d) | drafts %ld/%ld (%.1f%%) | S4+ %ld/%ld S3 %ld/%ld Rs %ld/%ld By %ld/%ld Tri %ld/%ld Bi %ld/%ld Ra %ld/%ld c2=%ld/%ld | C[1,2,4,6]=%.1f,%.1f,%.1f,%.1f\n",
             spk, nd - mis, nd, (unsigned long long)vh, (unsigned long long)th,
             nd / (ms_tot / 1e3), ms_tot / nd, nd / dec_s, (nd / (ms_tot / 1e3)) / (nd / dec_s),
             steps, spec_steps, drafts_acc, drafts_prop, drafts_prop ? 100.0 * drafts_acc / drafts_prop : 0.0,
             drafter.tier_hits(1), drafter.tier_props(1), drafter.tier_hits(2), drafter.tier_props(2),
             drafter.tier_hits(5), drafter.tier_props(5), drafter.tier_hits(6), drafter.tier_props(6),
             drafter.tier_hits(3), drafter.tier_props(3), drafter.tier_hits(4), drafter.tier_props(4),
+            drafter.tier_hits(7), drafter.tier_props(7), drafter.c2_hits(), drafter.c2_checks(),
             drafter.cost_ms(1), drafter.cost_ms(2), drafter.cost_ms(4), drafter.cost_ms(6));
     // Also run a warm n=1 bracket right after --spec so warm-cache comparison is 100% fair!
     if (arg(argc, argv, "--warm-ctrl", "0") == "1") {

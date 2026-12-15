@@ -1383,7 +1383,7 @@ void Model::warmup_verify(int max_k) {
   d.pipeline("arch_router_fused_bf16_n");
 }
 
-int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out_margins) {
+int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out_margins, const float* draft_reach) {
   if (n <= 1) {
     out_toks[0] = decode(toks[0]);
     if (out_margins) out_margins[0] = last_margin_;
@@ -1840,10 +1840,12 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
   }
   const double encode_ms = tenc.ms();
   e.commit();
+  static const float pf_reach_min = (float)env_f("MACSEEK_VERIFY_PF_REACH", 0.50);
   if (l0_pred_on && !P.mem_pressure) {
     int l0_ids[48], l0_cnt = 0;
     uint8_t seen[384] = {};
     for (int t = 0; t < n; t++) {
+      if (t > 0 && draft_reach && draft_reach[t] < pf_reach_min) continue;
       if ((uint32_t)toks[t] >= P.l0_tab.size()) continue;
       const auto& ent = P.l0_tab[(uint32_t)toks[t]];
       if (ent.tok == toks[t]) {
@@ -1879,6 +1881,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     float best_sc[384];
     int cand_ids[64], cand_cnt = 0;
     for (int t = 0; t < n; t++) {
+      if (t > 0 && draft_reach && draft_reach[t] < pf_reach_min) continue;
       const int k_per = (t == 0) ? std::min(pred_k, 8) : std::min(pred_k, 6);
       const float* lg = (const float*)V.plog.cpu() + (size_t)t * 384;
       std::pair<float, int> sc[384];

@@ -80,7 +80,8 @@ class Model {
   // Writes exact greedy next tokens to out_toks[0..n-1] (and optional top1-top2 chunk margins to out_margins[0..n-1]),
   // commits only keep (1..n) accepted tokens with < 3 us CPU rollback of KV/compressor/engram state, advances
   // pos_ += keep, and returns keep.
-  int verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out_margins = nullptr);
+  int verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out_margins = nullptr,
+                  const float* draft_reach = nullptr);
   // Pre-allocate verify_step scratch and compile verify Metal PSOs up to max_k (0 state mutation, avoids cold PSO stall).
   void warmup_verify(int max_k = 8);
   // Top1 - second-chunk-max logit margin from the most recent decode() call (0-cost read from argmax sample_part).
