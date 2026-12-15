@@ -31,7 +31,8 @@ class SpecDrafter {
     bool use_bigram = true;  // enable Tier 4 bigram fallback
     bool use_resync = true;  // enable Tier 5 near-copy resync cursor
     bool use_byte = true;    // enable Tier 6 tokenizer-aware byte/indent suffix matcher
-    bool use_rare = true;    // enable Tier 7 IDF rare-token 1-occurrence PPM continuation
+    bool use_rare = true;    // enable Tier 7 IDF rare-token + subword identifier completion
+    bool use_indent = true;  // enable Tier 8 structural line-indentation carry-over
     bool adaptive = true;    // enable live cost-model DP & per-tier calibration
   };
 
@@ -42,6 +43,7 @@ class SpecDrafter {
     head3_.assign(kSufSize, -1);
     tri_.assign(kTriSize, Top4Entry{});
     bi_.assign(kBiSize, Top4Entry{});
+    ident_.assign(kIdentSize, Top4Entry{});
     uni_cnt_.assign(kUniSize, 0);
     if (tok_ && o_.use_byte) head_b6_.assign(kByteSize, -1);
     reset_stats();
@@ -66,18 +68,26 @@ class SpecDrafter {
     if (!head_b6_.empty()) std::fill(head_b6_.begin(), head_b6_.end(), -1);
     std::fill(tri_.begin(), tri_.end(), Top4Entry{});
     std::fill(bi_.begin(), bi_.end(), Top4Entry{});
+    std::fill(ident_.begin(), ident_.end(), Top4Entry{});
     std::fill(uni_cnt_.begin(), uni_cnt_.end(), 0);
+    at_line_start_ = false;
+    prev_was_opener_ = false;
+    prev_was_dedent_ = false;
+    line_has_code_ = false;
+    last_non_ws_ = 0;
+    last_indent_tok_ = -1;
+    last_open_indent_tok_ = -1;
     reset_stats();
   }
 
   void reset_stats() {
-    // Measured warm wall-time curves (ms/step @ 45.5 GiB M5 Pro with Two-Phase I/O + 384 KiB chunks + TG Virtual-ks):
-    const float hits[9]  = {0.f, 40.0f, 51.0f, 63.0f, 75.5f, 92.5f, 110.0f, 128.5f, 147.0f};
-    const float miss[9]  = {0.f, 40.0f, 59.5f, 73.0f, 87.5f, 105.5f, 124.0f, 143.0f, 162.0f};
+    // Measured warm wall-time curves (ms/step @ 45.4 GiB M5 Pro after Wave 9C/10C):
+    const float hits[9]  = {0.f, 39.0f, 50.5f, 62.0f, 74.0f, 90.0f, 107.0f, 125.0f, 143.0f};
+    const float miss[9]  = {0.f, 39.0f, 58.0f, 71.0f, 85.0f, 102.0f, 120.0f, 138.0f, 156.0f};
     for (int k = 0; k < 9; k++) { cost_hit_[k] = hits[k]; cost_miss_[k] = miss[k]; k_seen_[k] = 0; }
-    // Per-tier calibration priors: 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte, 7=Rare-IDF
-    const float p_sum[kNumTiers] = {6.f, 6.f, 5.f, 5.f, 5.f, 5.f, 5.f, 5.f};
-    const float h_sum[kNumTiers] = {6.f, 6.f, 4.0f, 4.2f, 2.8f, 3.8f, 3.6f, 3.8f};
+    // Per-tier calibration priors: 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte, 7=Rare/Ident, 8=Indent
+    const float p_sum[kNumTiers] = {6.f, 6.f, 5.f, 5.f, 5.f, 5.f, 5.f, 5.f, 5.f};
+    const float h_sum[kNumTiers] = {6.f, 6.f, 4.0f, 4.2f, 2.8f, 3.8f, 3.6f, 4.0f, 3.8f};
     for (int i = 0; i < kNumTiers; i++) {
       tier_props_[i] = tier_hits_[i] = 0;
       tier_pred_sum_[i] = p_sum[i];
@@ -128,20 +138,56 @@ class SpecDrafter {
       prev_occ_[s] = head3_[idx];
       head3_[idx] = s;
     }
-    // Append token piece bytes and index 6-byte windows (lowercase-folded for case invariance).
-    if (tok_ && o_.use_byte && !head_b6_.empty()) {
+    // Append token piece bytes, index 6-byte windows, update mid-word identifier map & line-indentation tracker.
+    if (tok_) {
       std::string_view pc = tok_->piece(tok, false);
       if (!pc.empty()) {
-        const size_t old_sz = bytes_.size();
-        bytes_.append(pc.data(), pc.size());
-        prev_b6_.resize(bytes_.size(), -1);
-        const size_t start_i = old_sz >= 6 ? (old_sz - 5) : 0;
-        const size_t end_i = bytes_.size() >= 6 ? (bytes_.size() - 6) : 0;
-        if (bytes_.size() >= 6) {
-          for (size_t i = start_i; i <= end_i; i++) {
-            const size_t idx = (size_t)hash6_ci(bytes_.data() + i) & (kByteSize - 1);
-            prev_b6_[i] = head_b6_[idx];
-            head_b6_[idx] = (int)i;
+        if (pos >= 1 && o_.use_rare) {
+          std::string_view prev_pc = tok_->piece(hist_[pos - 1], false);
+          if (is_ident_head(prev_pc)) {
+            const uint64_t ikey = (uint64_t)(uint32_t)hist_[pos - 1] + 0x517cc1b727220a95ull;
+            const int32_t val = is_ident_cont(pc) ? tok : -2;  // -2 = word ended sentinel -> true P(cont | head)!
+            update_top4(ident_[mix64(ikey) & (kIdentSize - 1)], ikey, val, w, fw, aw);
+          }
+        }
+        if (o_.use_indent) {
+          if (at_line_start_) {
+            if (is_pure_spaces(pc)) {
+              if (prev_was_opener_) last_open_indent_tok_ = tok;
+              last_indent_tok_ = tok;
+              at_line_start_ = false;
+            } else if (pc[0] != '\n') {
+              last_indent_tok_ = -1;
+              at_line_start_ = false;
+            }
+          }
+          if (!line_has_code_ && !is_pure_spaces(pc) && pc[0] != '\n') {
+            line_has_code_ = true;
+            prev_was_dedent_ = (pc == "return" || pc == "break" || pc == "continue" ||
+                                pc == "pass" || pc == "raise" || pc == " return" || pc == " break");
+          }
+          for (char c : pc) {
+            if (c == '\n') {
+              prev_was_opener_ = (last_non_ws_ == ':' || last_non_ws_ == '{');
+              at_line_start_ = true;
+              line_has_code_ = false;
+            } else if (c != ' ' && c != '\t' && c != '\r') {
+              last_non_ws_ = c;
+            }
+          }
+        }
+        if (o_.use_byte && !head_b6_.empty()) {
+          const size_t old_sz = bytes_.size();
+          bytes_.append(pc.data(), pc.size());
+          prev_b6_.resize(bytes_.size(), -1);
+          const size_t start_i = old_sz >= 6 ? (old_sz - 5) : 0;
+          const size_t end_i = bytes_.size() >= 6 ? (bytes_.size() - 6) : 0;
+          if (bytes_.size() >= 6) {
+            for (size_t i = start_i; i <= end_i; i++) {
+              const size_t idx = (size_t)hash6_ci(bytes_.data() + i) & (kByteSize - 1);
+              prev_b6_[i] = head_b6_[idx];
+              head_b6_[idx] = (int)i;
+            }
           }
         }
       }
@@ -352,7 +398,26 @@ class SpecDrafter {
       }
     }
 
-    // 2) Extend or initialize with Smooth Margin-Tagged Top-4 Trigram / Bigram PPM backoff!
+    // 1d) Tier 8: Structural Line-Indentation Carry-Over (right after '\n' in Python/JSON/C++)!
+    if (o_.use_indent && tok_ && max_len == 1 && at_line_start_ && !prev_was_dedent_) {
+      int32_t ind_tok = -1;
+      float p_ind = 0.f;
+      if (prev_was_opener_ && last_open_indent_tok_ >= 0) {
+        ind_tok = last_open_indent_tok_;
+        p_ind = 0.72f;
+      } else if (!prev_was_opener_ && last_non_ws_ != '}' && last_indent_tok_ >= 0) {
+        ind_tok = last_indent_tok_;
+        p_ind = 0.70f;
+      }
+      if (ind_tok >= 0) {
+        cand[1] = ind_tok;
+        cp[1] = std::clamp(p_ind * cal_factor(8), 0.08f, 0.90f);
+        max_len = 2;
+        tier_used = 8;
+      }
+    }
+
+    // 2) Extend or initialize with Smooth Margin-Tagged Top-4 Trigram / Bigram / Ident-Subword PPM backoff!
     if (max_len < o_.max_k) {
       int32_t prev2 = (max_len >= 2) ? cand[max_len - 2] : (end_p >= 2 ? at(end_p - 2) : -1);
       int32_t prev1 = cand[max_len - 1];
@@ -390,6 +455,21 @@ class SpecDrafter {
                 p_raw = (u1 <= 2) ? 0.78f : 0.66f;
                 tr = 7;
               }
+            }
+          }
+        }
+        if (tr == 0 && o_.use_rare && tok_ && prev1 >= 0) {
+          // Tier 7b: Mid-word subword identifier completion ("postal" -> "_code", "child" -> "pos", "Halv" -> "orsen")
+          const uint64_t ikey = (uint64_t)(uint32_t)prev1 + 0x517cc1b727220a95ull;
+          const auto& e = ident_[mix64(ikey) & (kIdentSize - 1)];
+          if (e.tag == ikey && e.total >= 1) {
+            int bi = best_slot(e);
+            if (bi >= 0 && e.next[bi] >= 0 && e.ambig[bi] == 0 &&
+                (float)e.cnt[bi] >= 0.80f * (float)e.total &&
+                (e.cnt[bi] >= 2 || (e.forced[bi] > 0 && tok_->piece(prev1, false).size() >= 5))) {
+              nxt = e.next[bi];
+              p_raw = (e.cnt[bi] >= 2) ? 0.82f : 0.70f;
+              tr = 7;
             }
           }
         }
@@ -513,10 +593,11 @@ class SpecDrafter {
   float cost_miss_ms(int k) const { return (k >= 1 && k <= 8) ? cost_miss_[k] : 0.f; }
 
  private:
-  static constexpr int kNumTiers = 8;           // 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte, 7=Rare-IDF
+  static constexpr int kNumTiers = 9;           // 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte, 7=Rare/Ident, 8=Ind
   static constexpr size_t kSufSize  = 1 << 18;  // 262K 3-gram heads
   static constexpr size_t kTriSize  = 1 << 18;  // 262K top-4 trigram buckets
   static constexpr size_t kBiSize   = 1 << 16;  // 65K top-4 bigram buckets
+  static constexpr size_t kIdentSize = 1 << 15; // 32K mid-word subword identifier buckets
   static constexpr size_t kByteSize = 1 << 18;  // 262K 6-byte suffix heads
   static constexpr size_t kUniSize  = 1 << 17;  // 131K unigram counts (covers 129K DeepSeek vocab with 0 collisions!)
 
@@ -529,6 +610,25 @@ class SpecDrafter {
     uint32_t total = 0;
   };
 
+  static inline bool is_id_ch(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+  }
+  static inline bool is_ident_head(std::string_view pc) {
+    if (pc.size() < 2) return false;
+    int n_id = 0;
+    for (char c : pc) if (is_id_ch(c)) n_id++;
+    return n_id >= 2 && is_id_ch(pc.back());
+  }
+  static inline bool is_ident_cont(std::string_view pc) {
+    if (pc.empty() || !is_id_ch(pc[0])) return false;
+    for (char c : pc) if (!is_id_ch(c)) return false;
+    return true;
+  }
+  static inline bool is_pure_spaces(std::string_view pc) {
+    if (pc.size() < 2) return false;
+    for (char c : pc) if (c != ' ') return false;
+    return true;
+  }
   static inline uint8_t ascii_lo(char c) {
     return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : (uint8_t)c;
   }
@@ -619,7 +719,15 @@ class SpecDrafter {
   std::vector<int> head_b6_;
   std::vector<Top4Entry> tri_;
   std::vector<Top4Entry> bi_;
+  std::vector<Top4Entry> ident_;
   std::vector<uint16_t> uni_cnt_;
+  bool at_line_start_ = false;
+  bool prev_was_opener_ = false;
+  bool prev_was_dedent_ = false;
+  bool line_has_code_ = false;
+  char last_non_ws_ = 0;
+  int32_t last_indent_tok_ = -1;
+  int32_t last_open_indent_tok_ = -1;
   int prompt_end_ = 0;
   int prompt_byte_end_ = 0;
   int cursor_pos_ = -1;
