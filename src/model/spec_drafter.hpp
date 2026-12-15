@@ -1,19 +1,24 @@
 #pragma once
-// Deterministic 5-tier PPM + occurrence-chained + resync-cursor speculative drafter (0 external weights, < 5 us/step,
-// 100% bit-exact when verified by Model::verify_step).
-//   Tier 1: Occurrence-chained suffix matcher (lengths 4..16, walks up to 12 recent 3-gram occurrences for longest
-//           match + consensus voting, 3x weight for online generated output vs prompt).
-//   Tier 2: Short suffix match (length 3, independently calibrated).
-//   Tier 3: Top-4 count/recency + logit-margin-tagged trigram table (262K buckets, 64-bit collision-free tag).
-//   Tier 4: Top-4 count/recency + logit-margin-tagged bigram table (65K buckets, high-margin forced boost).
-//   Tier 5: Near-copy Resync Cursor — remembers the active match cursor across single-token/value divergences
-//           (JSON fields, Python templates, code edits, RAG) and re-locks within d in [0..12] tokens!
+// Deterministic 6-tier PPM + occurrence-chained + resync-cursor + tokenizer-aware byte/indent speculative drafter
+// (0 external weights, < 15 us/step, 100% bit-exact when verified by Model::verify_step).
+//   Tier 1 (S4+): Occurrence-chained exact token suffix matcher (lengths 4..16, consensus voting).
+//   Tier 2 (S3+): Consensus / online length-3 exact token suffix matcher.
+//   Tier 3 (Tri): Top-4 count/recency + smooth logit-margin-tagged trigram table (262K buckets).
+//   Tier 4 (Bi):  High-confidence forced bigram table (65K buckets).
+//   Tier 5 (Rs):  Near-copy 2-token Resync Cursor (re-locks after single-value divergences in JSON/code).
+//   Tier 6 (By):  Tokenizer-aware byte-level + indentation-translating suffix matcher (catches Python/JSON indent
+//                 shifts, leading-space / case variants, and subword BPE boundary splits!).
 //   Cost DP: Live online split hit/miss cost-model DP maximizing E[tokens] / E[cost(K)] with per-tier calibration.
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <string_view>
 #include <vector>
+
+#include "tok/tokenizer.hpp"
 
 namespace ms::ds41 {
 
@@ -25,40 +30,51 @@ class SpecDrafter {
     bool use_trigram = true; // enable Tier 3 trigram fallback
     bool use_bigram = true;  // enable Tier 4 bigram fallback
     bool use_resync = true;  // enable Tier 5 near-copy resync cursor
+    bool use_byte = true;    // enable Tier 6 tokenizer-aware byte/indent suffix matcher
     bool adaptive = true;    // enable live cost-model DP & per-tier calibration
   };
 
-  SpecDrafter() : SpecDrafter(Options{}) {}
-  explicit SpecDrafter(Options o) : o_(o) {
+  SpecDrafter() : SpecDrafter(Options{}, nullptr) {}
+  explicit SpecDrafter(Options o, const tok::Tokenizer* tok = nullptr) : o_(o), tok_(tok) {
     if (o_.max_k > 8) o_.max_k = 8;
     if (o_.max_k < 2) o_.max_k = 2;
     head3_.assign(kSufSize, -1);
     tri_.assign(kTriSize, Top4Entry{});
     bi_.assign(kBiSize, Top4Entry{});
+    if (tok_ && o_.use_byte) head_b6_.assign(kByteSize, -1);
     reset_stats();
+  }
+
+  void set_tokenizer(const tok::Tokenizer* tok) {
+    tok_ = tok;
+    if (tok_ && o_.use_byte && head_b6_.empty()) head_b6_.assign(kByteSize, -1);
   }
 
   void reset() {
     hist_.clear();
     prev_occ_.clear();
+    bytes_.clear();
+    prev_b6_.clear();
     prompt_end_ = 0;
+    prompt_byte_end_ = 0;
     cursor_pos_ = -1;
     cursor_stale_ = 0;
     last_prop_pos_ = -1;
     std::fill(head3_.begin(), head3_.end(), -1);
+    if (!head_b6_.empty()) std::fill(head_b6_.begin(), head_b6_.end(), -1);
     std::fill(tri_.begin(), tri_.end(), Top4Entry{});
     std::fill(bi_.begin(), bi_.end(), Top4Entry{});
     reset_stats();
   }
 
   void reset_stats() {
-    // Measured warm wall-time curves (ms/step @ 46 GiB M5 Pro with F32 TG Virtual-ks + IQ2_XXS dedup + two-phase I/O):
-    const float hits[9]  = {0.f, 39.5f, 52.0f, 64.5f, 77.5f, 94.5f, 112.5f, 131.5f, 150.5f};
-    const float miss[9]  = {0.f, 39.5f, 62.0f, 75.5f, 90.0f, 108.5f, 127.5f, 146.5f, 166.5f};
+    // Measured warm wall-time curves (ms/step @ 46 GiB M5 Pro with Two-Phase I/O + 384 KiB chunks + TG Virtual-ks):
+    const float hits[9]  = {0.f, 40.0f, 51.0f, 63.0f, 75.5f, 92.5f, 110.0f, 128.5f, 147.0f};
+    const float miss[9]  = {0.f, 40.0f, 59.5f, 73.0f, 87.5f, 105.5f, 124.0f, 143.0f, 162.0f};
     for (int k = 0; k < 9; k++) { cost_hit_[k] = hits[k]; cost_miss_[k] = miss[k]; k_seen_[k] = 0; }
-    // Honest per-tier calibration priors (S4+ starts optimistic; Tri/Bi/Rs start conservative so prose never drags!)
-    const float p_sum[kNumTiers] = {6.f, 6.f, 5.5f, 6.f, 5.5f, 5.5f};
-    const float h_sum[kNumTiers] = {6.f, 6.f, 2.5f, 4.2f, 2.5f, 3.8f};
+    // Per-tier calibration priors: 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte
+    const float p_sum[kNumTiers] = {6.f, 6.f, 5.f, 5.f, 5.f, 5.f, 5.f};
+    const float h_sum[kNumTiers] = {6.f, 6.f, 4.0f, 4.2f, 2.8f, 3.8f, 4.0f};
     for (int i = 0; i < kNumTiers; i++) {
       tier_props_[i] = tier_hits_[i] = 0;
       tier_pred_sum_[i] = p_sum[i];
@@ -66,31 +82,39 @@ class SpecDrafter {
     }
   }
 
-  // Mark boundary between prompt and generated output so online tokens receive 3x recency weight.
-  void mark_prompt_end() { prompt_end_ = (int)hist_.size(); }
+  void mark_prompt_end() {
+    prompt_end_ = (int)hist_.size();
+    prompt_byte_end_ = (int)bytes_.size();
+  }
 
   void observe(const int32_t* toks, int n, bool online = false) {
     hist_.reserve(hist_.size() + (size_t)n);
     prev_occ_.reserve(prev_occ_.size() + (size_t)n);
+    if (tok_ && o_.use_byte) {
+      bytes_.reserve(bytes_.size() + (size_t)n * 5);
+      prev_b6_.reserve(prev_b6_.size() + (size_t)n * 5);
+    }
     for (int i = 0; i < n; i++) observe_one(toks[i], online, -1.f);
   }
 
-  // margin >= 0: top1 - top2 logit margin from model output; high margin (>= 2.8) marks a forced continuation.
+  // margin >= 0: top1 - second-chunk-max logit margin from model output.
+  // Smooth confidence tagging: forced (>= 1.6f), neutral [0.9..1.6), ambiguous (< 0.9f).
   void observe_one(int32_t tok, bool online = true, float margin = -1.f) {
     const int pos = (int)hist_.size();
     hist_.push_back(tok);
     prev_occ_.push_back(-1);
-    const bool forced = (margin >= 2.8f);
-    const bool ambig = (margin >= 0.f && margin < 1.2f);
+    const bool forced = (margin >= 1.6f);
+    const bool ambig = (margin >= 0.f && margin < 0.9f);
     const uint16_t w = online ? (forced ? 4u : ambig ? 1u : 2u) : 1u;
     const uint16_t fw = forced ? w : 0u;
+    const uint16_t aw = ambig ? w : 0u;
     if (pos >= 1) {
       const uint64_t bkey = (uint64_t)(uint32_t)hist_[pos - 1] + 1ull;
-      update_top4(bi_[mix64(bkey) & (kBiSize - 1)], bkey, tok, w, fw, margin >= 0.f);
+      update_top4(bi_[mix64(bkey) & (kBiSize - 1)], bkey, tok, w, fw, aw);
     }
     if (pos >= 2) {
       const uint64_t tkey = ((uint64_t)(uint32_t)hist_[pos - 2] << 32) | (uint32_t)hist_[pos - 1];
-      update_top4(tri_[mix64(tkey) & (kTriSize - 1)], tkey ^ 0x9e3779b97f4a7c15ull, tok, w, fw, margin >= 0.f);
+      update_top4(tri_[mix64(tkey) & (kTriSize - 1)], tkey ^ 0x9e3779b97f4a7c15ull, tok, w, fw, aw);
     }
     if (pos >= 3) {
       const int s = pos - 3;
@@ -98,10 +122,28 @@ class SpecDrafter {
       prev_occ_[s] = head3_[idx];
       head3_[idx] = s;
     }
+    // Append token piece bytes and index 6-byte windows (lowercase-folded for case invariance).
+    if (tok_ && o_.use_byte && !head_b6_.empty()) {
+      std::string_view pc = tok_->piece(tok, false);
+      if (!pc.empty()) {
+        const size_t old_sz = bytes_.size();
+        bytes_.append(pc.data(), pc.size());
+        prev_b6_.resize(bytes_.size(), -1);
+        const size_t start_i = old_sz >= 6 ? (old_sz - 5) : 0;
+        const size_t end_i = bytes_.size() >= 6 ? (bytes_.size() - 6) : 0;
+        if (bytes_.size() >= 6) {
+          for (size_t i = start_i; i <= end_i; i++) {
+            const size_t idx = (size_t)hash6_ci(bytes_.data() + i) & (kByteSize - 1);
+            prev_b6_[i] = head_b6_[idx];
+            head_b6_[idx] = (int)i;
+          }
+        }
+      }
+    }
   }
 
   // Propose [cur_tok, draft_1, ..., draft_{k-1}] and return k in [1..max_k].
-  // tier_used: 0=none(n=1), 1=suffix(>=4), 2=suffix(3), 3=trigram, 4=bigram, 5=resync-cursor.
+  // tier_used: 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Resync, 6=Byte/Indent.
   int propose(int32_t cur_tok, int32_t* out_toks, int& tier_used, float* out_p = nullptr) const {
     out_toks[0] = cur_tok;
     if (out_p) out_p[0] = 1.0f;
@@ -119,9 +161,9 @@ class SpecDrafter {
     cp[0] = 1.0f;
     int max_len = 1;
 
-    // 1) Occurrence-chained suffix match on the last 3..16 tokens!
-    int best_pos = -1, best_L = 0;
-    float best_p1 = 0.f;
+    // 1) Occurrence-chained exact token suffix match on the last 3..16 tokens!
+    int best_pos = -1, best_L = 0, best_walked = 0;
+    float best_p1 = 0.f, best_share = 0.f;
     if (end_p >= 4 && o_.min_suffix <= 3) {
       const int32_t a0 = at(end_p - 3), a1 = at(end_p - 2), a2 = at(end_p - 1);
       const size_t idx = (size_t)hash3(a0, a1, a2) & (kSufSize - 1);
@@ -166,44 +208,48 @@ class SpecDrafter {
         for (int v = 1; v < n_votes; v++) if (vote_w[v] > vote_w[bi]) bi = v;
         best_pos = vote_pos[bi];
         best_L = vote_L[bi];
-        const float share = vote_w[bi] / std::max(tot_w, 1e-6f);
+        best_walked = walked;
+        best_share = vote_w[bi] / std::max(tot_w, 1e-6f);
+        const bool strong_s3 = (best_L == 3) &&
+                               ((walked >= 2 && best_share >= 0.78f) || (best_pos >= prompt_end_ && best_share >= 0.90f));
         const float len_prior = best_L >= 8 ? 0.98f : best_L >= 6 ? 0.95f : best_L >= 5 ? 0.87f :
-                                best_L >= 4 ? 0.74f : 0.34f;
-        const float cons_boost = (walked >= 2 && share > 0.75f) ? 0.06f : 0.0f;
-        best_p1 = std::min(0.98f, len_prior * (0.45f + 0.55f * share) + cons_boost);
+                                best_L >= 4 ? (walked >= 2 && best_share >= 0.78f ? 0.80f : 0.66f) :
+                                (strong_s3 ? 0.66f : 0.30f);
+        const float cons_boost = (walked >= 2 && best_share > 0.75f && best_L >= 5) ? 0.05f : 0.0f;
+        best_p1 = std::min(0.98f, len_prior * (0.45f + 0.55f * best_share) + cons_boost);
       }
     }
 
-    if (best_pos >= 0 && best_L >= o_.min_suffix) {
+    if (best_pos >= 0 && best_L >= o_.min_suffix && best_p1 >= 0.44f) {
       const int t1 = (best_L >= 4) ? 1 : 2;
       const float cal = cal_factor(t1);
       float p_step = std::clamp(best_p1 * cal, 0.05f, 0.98f);
-      const float decay = best_L >= 6 ? 0.99f : best_L >= 4 ? 0.93f : 0.72f;
-      for (int k = 1; k < o_.max_k && best_pos + (k - 1) < N; k++) {
+      const float decay = best_L >= 6 ? 0.99f : best_L >= 5 ? 0.94f : best_L >= 4 ? 0.88f : 0.76f;
+      const int cap_k = (best_L == 3) ? std::min(o_.max_k, 4) : o_.max_k;
+      for (int k = 1; k < cap_k && best_pos + (k - 1) < N; k++) {
         cand[k] = hist_[best_pos + (k - 1)];
         cp[k] = p_step;
         max_len = k + 1;
         p_step *= decay;
       }
       tier_used = t1;
-      if (best_L >= 4) last_prop_pos_ = best_pos;
+      if (best_L >= 4 || best_walked >= 2) last_prop_pos_ = best_pos;
     }
 
-    // 1b) Tier 5: Near-copy Resync Cursor (JSON fields, Python templates, structured edits, RAG)!
-    // Requires a clean 2-token anchor within d in [0..24] so it re-locks on multi-field templates without false hits.
-    if (o_.use_resync && max_len == 1 && cursor_pos_ >= 1 && cursor_stale_ <= 32 && cursor_pos_ < N - 2) {
+    // 1b) Tier 5: Near-copy 2-token Resync Cursor (JSON fields, Python templates, structured edits, RAG)!
+    if (o_.use_resync && max_len == 1 && cursor_pos_ >= 1 && cursor_stale_ <= 18 && cursor_pos_ < N - 2) {
       int rpos = -1;
       const int32_t prev1 = at(end_p - 2);
-      const int max_d = std::min(24, N - 2 - cursor_pos_);
+      const int max_d = std::min(16, N - 2 - cursor_pos_);
       for (int d = 0; d <= max_d; d++) {
         int p = cursor_pos_ + d;
         if (p >= 1 && hist_[p] == cur_tok && hist_[p - 1] == prev1) { rpos = p + 1; break; }
       }
       if (rpos >= 0 && rpos < N) {
         const float cal = cal_factor(5);
-        float p_step = std::clamp(0.84f * cal, 0.08f, 0.95f);
-        const float decay = 0.90f;
-        const int cap_k = std::min(o_.max_k, 6);
+        float p_step = std::clamp(0.74f * cal, 0.08f, 0.92f);
+        const float decay = 0.86f;
+        const int cap_k = std::min(o_.max_k, 5);
         for (int k = 1; k < cap_k && rpos + (k - 1) < N; k++) {
           cand[k] = hist_[rpos + (k - 1)];
           cp[k] = p_step;
@@ -215,7 +261,89 @@ class SpecDrafter {
       }
     }
 
-    // 2) Extend or initialize with Margin-Tagged Top-4 Trigram / Bigram PPM backoff!
+    // 1c) Tier 6: Tokenizer-aware byte-level + indentation-translating suffix matcher!
+    // Catches Python/JSON indent shifts ("\n        " vs "\n    "), case/space shifts ("The" vs " the"),
+    // and subword completions ("_sift" -> "up(heap, 0)", "postal" -> "_code\": \"")!
+    if (o_.use_byte && tok_ && max_len == 1 && bytes_.size() >= 14 && !head_b6_.empty()) {
+      const size_t B = bytes_.size();
+      const size_t q0 = B - 6;
+      const size_t idx = (size_t)hash6_ci(bytes_.data() + q0) & (kByteSize - 1);
+      int cur = head_b6_[idx];
+      int best_bm = -1, best_bL = 0, walked = 0;
+      float best_score = 0.f;
+      while (cur >= 0 && walked < 14) {
+        if ((size_t)cur < q0 && (size_t)cur + 8 < B && eq6_ci(bytes_.data() + cur, bytes_.data() + q0)) {
+          walked++;
+          int bL = 6;
+          while (bL < 36 && cur - (bL - 6) - 1 >= 0 && (int)q0 - (bL - 6) - 1 >= 0 &&
+                 ascii_lo(bytes_[cur - (bL - 6) - 1]) == ascii_lo(bytes_[q0 - (bL - 6) - 1])) {
+            bL++;
+          }
+          // Count exact-case trailing match bytes too
+          int exact_tail = 0;
+          while (exact_tail < 6 && bytes_[cur + 5 - exact_tail] == bytes_[q0 + 5 - exact_tail]) exact_tail++;
+          if (bL >= 12 && exact_tail >= 5) {
+            const float online_mul = (cur >= prompt_byte_end_) ? 2.2f : 1.0f;
+            const float age = (float)(B - (size_t)(cur + 6));
+            const float sc = (float)(bL * bL) * online_mul / (1.0f + 0.00004f * age);
+            if (sc > best_score) { best_score = sc; best_bm = cur + 6; best_bL = bL; }
+          }
+        }
+        cur = prev_b6_[cur];
+      }
+      if (best_bm > 0 && best_bL >= 12 && (size_t)best_bm < B) {
+        const size_t cont_len = std::min<size_t>(32, B - (size_t)best_bm);
+        std::string cont(bytes_.data() + best_bm, cont_len);
+        // Indentation translation: measure current line's leading spaces and match line's leading spaces.
+        const int cur_ind = line_indent(bytes_, B);
+        const int old_ind = line_indent(bytes_, (size_t)best_bm);
+        if (cur_ind >= 0 && old_ind >= 0 && cur_ind != old_ind) {
+          std::string translated;
+          translated.reserve(cont.size() + 16);
+          for (size_t i = 0; i < cont.size(); ) {
+            if (cont[i] == '\n') {
+              translated.push_back('\n');
+              i++;
+              int sp = 0;
+              while (i < cont.size() && cont[i] == ' ') { sp++; i++; }
+              int adj = std::max(0, sp + (cur_ind - old_ind));
+              translated.append((size_t)adj, ' ');
+            } else {
+              translated.push_back(cont[i++]);
+            }
+          }
+          cont.swap(translated);
+        }
+        // Re-tokenize [prev1, cur_tok] + cont and verify alignment with cur_tok so BPE boundaries are exact!
+        std::string_view p0 = tok_->piece(at(end_p - 2), false);
+        std::string_view p1 = tok_->piece(cur_tok, false);
+        std::string probe;
+        probe.reserve(p0.size() + p1.size() + cont.size());
+        probe.append(p0.data(), p0.size());
+        probe.append(p1.data(), p1.size());
+        probe.append(cont);
+        auto toks_enc = tok_->encode(probe, false, false);
+        int start_k = -1;
+        if (toks_enc.size() >= 3 && toks_enc[0] == at(end_p - 2) && toks_enc[1] == cur_tok) start_k = 2;
+        else if (toks_enc.size() >= 2 && toks_enc[0] == cur_tok) start_k = 1;
+        if (start_k > 0) {
+          const float cal = cal_factor(6);
+          const float b_prior = best_bL >= 20 ? 0.86f : best_bL >= 16 ? 0.78f : 0.66f;
+          float p_step = std::clamp(b_prior * cal, 0.08f, 0.92f);
+          const float decay = best_bL >= 18 ? 0.90f : 0.80f;
+          const int cap_k = std::min(o_.max_k, 4);
+          for (int k = 1; k < cap_k && start_k + (k - 1) < (int)toks_enc.size(); k++) {
+            cand[k] = toks_enc[start_k + (k - 1)];
+            cp[k] = p_step;
+            max_len = k + 1;
+            p_step *= decay;
+          }
+          if (max_len > 1) tier_used = 6;
+        }
+      }
+    }
+
+    // 2) Extend or initialize with Smooth Margin-Tagged Top-4 Trigram / Bigram PPM backoff!
     if (max_len < o_.max_k) {
       int32_t prev2 = (max_len >= 2) ? cand[max_len - 2] : (end_p >= 2 ? at(end_p - 2) : -1);
       int32_t prev1 = cand[max_len - 1];
@@ -228,14 +356,14 @@ class SpecDrafter {
           const auto& e = tri_[mix64(tkey) & (kTriSize - 1)];
           if (e.tag == (tkey ^ 0x9e3779b97f4a7c15ull) && e.total >= 2) {
             int bi = best_slot(e);
-            if (bi >= 0 && e.cnt[bi] >= 2 && (float)e.cnt[bi] >= 0.62f * (float)e.total) {
+            if (bi >= 0 && e.cnt[bi] >= 2 && (float)e.cnt[bi] >= 0.60f * (float)e.total) {
               nxt = e.next[bi];
               float base_p = (float)e.cnt[bi] / ((float)e.total + 1.0f);
               if (e.forced[bi] > 0) {
                 float fr = (float)e.forced[bi] / std::max(1.f, (float)e.cnt[bi]);
-                p_raw = std::min(0.92f, base_p * (1.0f + 0.18f * fr));
-              } else if (e.has_margin && e.cnt[bi] < 6) {
-                p_raw = base_p * 0.58f;
+                p_raw = std::min(0.93f, base_p * (1.0f + 0.22f * fr));
+              } else if (e.ambig[bi] > 0 && e.cnt[bi] < 6) {
+                p_raw = base_p * 0.62f;  // only penalize genuinely low-margin (<0.9) ambiguous trigrams!
               } else {
                 p_raw = base_p;
               }
@@ -248,13 +376,12 @@ class SpecDrafter {
           const auto& e = bi_[mix64(bkey) & (kBiSize - 1)];
           if (e.tag == bkey && e.total >= 4) {
             int bi = best_slot(e);
-            // Strict high-precision bigram gate: requires strong dominance (>=72%) and forced model confidence.
             if (bi >= 0 && e.cnt[bi] >= 4 && (float)e.cnt[bi] >= 0.72f * (float)e.total &&
-                (e.forced[bi] * 2 >= e.cnt[bi] || e.cnt[bi] >= 8)) {
+                (e.forced[bi] * 2 >= e.cnt[bi] || (e.ambig[bi] == 0 && e.cnt[bi] >= 8))) {
               nxt = e.next[bi];
               float base_p = (float)e.cnt[bi] / ((float)e.total + 2.0f);
               float fr = (float)e.forced[bi] / std::max(1.f, (float)e.cnt[bi]);
-              p_raw = std::min(0.86f, base_p * (0.90f + 0.15f * fr));
+              p_raw = std::min(0.88f, base_p * (0.92f + 0.16f * fr));
               tr = 4;
             }
           }
@@ -272,7 +399,7 @@ class SpecDrafter {
 
     if (max_len <= 1) return 1;
 
-    // 3) Optimal K selection via split hit/miss cost-model DP (non-compounding +3% win required over K=1!)
+    // 3) Optimal K selection via split hit/miss cost-model DP (non-compounding +2.5% win required over K=1!)
     const float base_rate = 1.0f / cost_hit_[1];
     int best_k = 1;
     float best_rate = base_rate;
@@ -285,7 +412,7 @@ class SpecDrafter {
       const float rate = e_toks / e_cost;
       if (!o_.adaptive) {
         if (reach >= 0.40f) best_k = k;
-      } else if (rate > best_rate && rate > base_rate * 1.03f) {
+      } else if (rate > best_rate && rate > base_rate * 1.025f) {
         best_rate = rate;
         best_k = k;
       }
@@ -301,7 +428,7 @@ class SpecDrafter {
 
   // Record live step timing, per-tier calibration feedback, and advance/expire the resync cursor.
   void record_step(int k, int keep, double step_ms, int tier_used, const float* pred_p = nullptr) {
-    if (last_prop_pos_ >= 0 && (tier_used == 1 || tier_used == 5)) {
+    if (last_prop_pos_ >= 0 && (tier_used == 1 || tier_used == 2 || tier_used == 5)) {
       if (keep >= 2) {
         cursor_pos_ = last_prop_pos_ + (keep - 1);
         cursor_stale_ = 0;
@@ -312,13 +439,14 @@ class SpecDrafter {
     } else if (cursor_pos_ >= 0) {
       cursor_pos_ += keep;
       cursor_stale_ += keep;
-      if (cursor_stale_ > 34) cursor_pos_ = -1;
+      if (cursor_stale_ > 38) cursor_pos_ = -1;
     }
 
     if (k >= 1 && k <= 8 && step_ms > 5.0 && step_ms < 1000.0) {
       if (k == 1) {
-        float clamped = std::min((float)step_ms, cost_hit_[1] * 1.45f);
-        cost_hit_[1] = cost_miss_[1] = 0.88f * cost_hit_[1] + 0.12f * clamped;
+        const float alpha = k_seen_[1] < 8 ? (1.0f / (float)(k_seen_[1] + 2)) : 0.12f;
+        float clamped = std::min((float)step_ms, cost_hit_[1] * 1.50f);
+        cost_hit_[1] = cost_miss_[1] = (1.0f - alpha) * cost_hit_[1] + alpha * clamped;
       } else {
         float& dst = (keep == k) ? cost_hit_[k] : cost_miss_[k];
         float clamped = std::min((float)step_ms, dst * 1.45f);
@@ -338,37 +466,48 @@ class SpecDrafter {
     tier_hit_sum_[tier_used] = 0.92f * tier_hit_sum_[tier_used] + (float)hits;
   }
 
-  void feedback(int tier_used, int drafts_proposed, int drafts_accepted) {
-    if (tier_used >= 1 && tier_used < kNumTiers && drafts_proposed > 0) {
-      tier_props_[tier_used] += drafts_proposed;
-      tier_hits_[tier_used] += drafts_accepted;
-    }
-  }
-
   long tier_props(int t) const { return (t >= 1 && t < kNumTiers) ? tier_props_[t] : 0; }
   long tier_hits(int t) const { return (t >= 1 && t < kNumTiers) ? tier_hits_[t] : 0; }
-  long t1_props() const { return tier_props_[1] + tier_props_[2]; }
-  long t1_hits() const { return tier_hits_[1] + tier_hits_[2]; }
-  long t2_props() const { return tier_props_[3] + tier_props_[4]; }
-  long t2_hits() const { return tier_hits_[3] + tier_hits_[4]; }
   float cost_ms(int k) const { return (k >= 1 && k <= 8) ? cost_hit_[k] : 0.f; }
   float cost_miss_ms(int k) const { return (k >= 1 && k <= 8) ? cost_miss_[k] : 0.f; }
 
  private:
-  static constexpr int kNumTiers = 6;          // 0=none, 1=S4+, 2=S3, 3=Tri, 4=Bi, 5=Resync
-  static constexpr size_t kSufSize = 1 << 18;  // 262K 3-gram heads (1 MB)
-  static constexpr size_t kTriSize = 1 << 18;  // 262K top-4 trigram buckets (zero collision on 32K+ prompts!)
-  static constexpr size_t kBiSize  = 1 << 16;  // 65K top-4 bigram buckets
+  static constexpr int kNumTiers = 7;           // 0=none, 1=S4+, 2=S3+, 3=Tri, 4=Bi, 5=Rs, 6=Byte
+  static constexpr size_t kSufSize  = 1 << 18;  // 262K 3-gram heads
+  static constexpr size_t kTriSize  = 1 << 18;  // 262K top-4 trigram buckets
+  static constexpr size_t kBiSize   = 1 << 16;  // 65K top-4 bigram buckets
+  static constexpr size_t kByteSize = 1 << 18;  // 262K 6-byte suffix heads
 
   struct Top4Entry {
     uint64_t tag = 0;
     int32_t next[4] = {-1, -1, -1, -1};
     uint16_t cnt[4] = {0, 0, 0, 0};
     uint16_t forced[4] = {0, 0, 0, 0};
+    uint16_t ambig[4] = {0, 0, 0, 0};
     uint32_t total = 0;
-    uint8_t has_margin = 0;
   };
 
+  static inline uint8_t ascii_lo(char c) {
+    return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : (uint8_t)c;
+  }
+  static inline uint64_t hash6_ci(const char* p) {
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < 6; i++) h = (h ^ ascii_lo(p[i])) * 1099511628211ull;
+    return h ^ (h >> 32);
+  }
+  static inline bool eq6_ci(const char* a, const char* b) {
+    for (int i = 0; i < 6; i++) if (ascii_lo(a[i]) != ascii_lo(b[i])) return false;
+    return true;
+  }
+  static inline int line_indent(const std::string& s, size_t pos) {
+    if (pos == 0 || pos > s.size()) return -1;
+    size_t i = pos;
+    while (i > 0 && s[i - 1] != '\n') i--;
+    if (i == 0 && s[0] != ' ') return 0;
+    int sp = 0;
+    while (i + (size_t)sp < pos && s[i + (size_t)sp] == ' ') sp++;
+    return sp;
+  }
   static inline uint64_t mix64(uint64_t x) {
     x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
     x ^= x >> 27; x *= 0x94d049bb133111ebull;
@@ -381,21 +520,20 @@ class SpecDrafter {
     h = (h ^ (uint32_t)c) * 1099511628211ull;
     return h ^ (h >> 32);
   }
-  static inline void update_top4(Top4Entry& e, uint64_t tag, int32_t tok, uint16_t w, uint16_t fw, bool has_m) {
+  static inline void update_top4(Top4Entry& e, uint64_t tag, int32_t tok, uint16_t w, uint16_t fw, uint16_t aw) {
     if (e.tag != tag) {
       e.tag = tag;
-      e.next[0] = tok; e.cnt[0] = w; e.forced[0] = fw;
+      e.next[0] = tok; e.cnt[0] = w; e.forced[0] = fw; e.ambig[0] = aw;
       e.next[1] = e.next[2] = e.next[3] = -1;
       e.cnt[1] = e.cnt[2] = e.cnt[3] = 0;
       e.forced[1] = e.forced[2] = e.forced[3] = 0;
+      e.ambig[1] = e.ambig[2] = e.ambig[3] = 0;
       e.total = w;
-      e.has_margin = has_m ? 1 : 0;
       return;
     }
-    if (has_m) e.has_margin = 1;
     if (e.total > 30000) {
       e.total >>= 1;
-      for (int i = 0; i < 4; i++) { e.cnt[i] >>= 1; e.forced[i] >>= 1; }
+      for (int i = 0; i < 4; i++) { e.cnt[i] >>= 1; e.forced[i] >>= 1; e.ambig[i] >>= 1; }
     }
     e.total += w;
     int min_i = 0;
@@ -403,12 +541,13 @@ class SpecDrafter {
       if (e.next[i] == tok) {
         e.cnt[i] = (uint16_t)std::min<uint32_t>(65000u, (uint32_t)e.cnt[i] + w);
         e.forced[i] = (uint16_t)std::min<uint32_t>(65000u, (uint32_t)e.forced[i] + fw);
+        e.ambig[i] = (uint16_t)std::min<uint32_t>(65000u, (uint32_t)e.ambig[i] + aw);
         return;
       }
-      if (e.cnt[i] == 0) { e.next[i] = tok; e.cnt[i] = w; e.forced[i] = fw; return; }
+      if (e.cnt[i] == 0) { e.next[i] = tok; e.cnt[i] = w; e.forced[i] = fw; e.ambig[i] = aw; return; }
       if (e.cnt[i] < e.cnt[min_i]) min_i = i;
     }
-    if (w >= e.cnt[min_i]) { e.next[min_i] = tok; e.cnt[min_i] = w; e.forced[min_i] = fw; }
+    if (w >= e.cnt[min_i]) { e.next[min_i] = tok; e.cnt[min_i] = w; e.forced[min_i] = fw; e.ambig[min_i] = aw; }
     else e.cnt[min_i] = (uint16_t)(e.cnt[min_i] - 1);
   }
   static inline int best_slot(const Top4Entry& e) {
@@ -423,12 +562,17 @@ class SpecDrafter {
   }
 
   Options o_;
+  const tok::Tokenizer* tok_ = nullptr;
   std::vector<int32_t> hist_;
   std::vector<int> prev_occ_;
   std::vector<int> head3_;
+  std::string bytes_;
+  std::vector<int> prev_b6_;
+  std::vector<int> head_b6_;
   std::vector<Top4Entry> tri_;
   std::vector<Top4Entry> bi_;
   int prompt_end_ = 0;
+  int prompt_byte_end_ = 0;
   int cursor_pos_ = -1;
   int cursor_stale_ = 0;
   mutable int last_prop_pos_ = -1;

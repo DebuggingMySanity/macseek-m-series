@@ -307,8 +307,10 @@ void encode_dec_moe_table(Enc& e, DecCtx& c, int l, QType t_gate_up, QType t_dow
   id<MTLDevice> dev = (__bridge id<MTLDevice>)Device::get().device();
   static id<MTLFence> f_att = [dev newFence];
   static id<MTLFence> f_gap = [dev newFence];
+  static id<MTLFence> f_gu = [dev newFence];
   auto ce = [&]() { return (__bridge id<MTLComputeCommandEncoder>)e.encoder(); };
   id<MTLSharedEvent> rdy = (__bridge id<MTLSharedEvent>)s.rdy, go = (__bridge id<MTLSharedEvent>)s.go;
+  id<MTLSharedEvent> go_dn = (__bridge id<MTLSharedEvent>)s.go_dn;
   const uint64_t v = s.value_base + 1 + (uint64_t)l;
   const bool hs = rdy && go && !sk(c, kSkipEvents);
   const bool skip_s = sk(c, kSkipMoeShared), skip_r = sk(c, kSkipMoeRouted);
@@ -348,7 +350,16 @@ void encode_dec_moe_table(Enc& e, DecCtx& c, int l, QType t_gate_up, QType t_dow
     [ce() waitForFence:f_gap];
     if (!arena.empty()) e.use_resources(arena);
     if (late_sd) q::encode_moe_decode_table_part(e, m, table, q::MoePart::SharedDown);
-    if (do_after) q::encode_moe_decode_table_part(e, m, table, after);
+    if (do_after && go_dn && after == q::MoePart::Routed) {
+      q::encode_moe_decode_table_part(e, m, table, q::MoePart::RoutedGu);
+      [ce() updateFence:f_gu];
+      e.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:go_dn value:v]; });
+      [ce() waitForFence:f_gu];
+      if (!arena.empty()) e.use_resources(arena);
+      q::encode_moe_decode_table_part(e, m, table, q::MoePart::RoutedDown);
+    } else if (do_after) {
+      q::encode_moe_decode_table_part(e, m, table, after);
+    }
   }
   bar(e, c);
 }

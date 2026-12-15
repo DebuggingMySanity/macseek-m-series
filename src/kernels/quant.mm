@@ -412,9 +412,11 @@ void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& 
   static const long env_sgu_nr = env_int("MACSEEK_MOE_SGU_NR", 1), env_sgu_ks = env_int("MACSEEK_MOE_SGU_KS", 1),
                     env_sgu_rsg = env_int("MACSEEK_MOE_SGU_RSG", 8), env_sd_nr = env_int("MACSEEK_MOE_SD_NR", 2),
                     env_sd_ks = env_int("MACSEEK_MOE_SD_KS", 1), env_sd_rsg = env_int("MACSEEK_MOE_SD_RSG", 4);
-  const bool gu_r = a.n_routed > 0 && (part == MoePart::All || part == MoePart::AfterSharedGu || part == MoePart::Routed);
+  const bool gu_r = a.n_routed > 0 && (part == MoePart::All || part == MoePart::AfterSharedGu ||
+                                       part == MoePart::Routed || part == MoePart::RoutedGu);
   const bool gu_s = a.has_shared && (part == MoePart::All || part == MoePart::SharedGu || part == MoePart::Shared);
-  const bool d_r = gu_r;
+  const bool d_r = a.n_routed > 0 && (part == MoePart::All || part == MoePart::AfterSharedGu ||
+                                      part == MoePart::Routed || part == MoePart::RoutedDown);
   const bool d_s = a.has_shared && (part == MoePart::All || part == MoePart::AfterSharedGu || part == MoePart::Shared ||
                                     part == MoePart::SharedDown);
   const char* r_gu = gu_r ? moe_routed_name(a.t_gate_up) : "iq1_s";

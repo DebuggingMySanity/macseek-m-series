@@ -87,7 +87,7 @@ void encode_moe_decode_table(Enc& e, const MoeDecodeArgs& a, const Buffer& table
 //   Shared then Routed           == All up to float summation order (y += shared; y += routed instead of one sum)
 //   SharedGu then SharedDown     == Shared, bit-identical (the shared expert's gate/up and its down projection alone)
 // SharedGu / Shared / SharedDown never read `table`.
-enum class MoePart { All, SharedGu, AfterSharedGu, Shared, Routed, SharedDown };
+enum class MoePart { All, SharedGu, AfterSharedGu, Shared, Routed, SharedDown, RoutedGu, RoutedDown };
 void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& table, MoePart part);
 
 // Exact multi-token MoE verify (n in 1..8, bit-identical to n sequential decode calls).

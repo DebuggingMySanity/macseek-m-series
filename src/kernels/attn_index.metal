@@ -694,6 +694,85 @@ kernel void attn_idx_score_dec2(device const float* qraw [[buffer(0)]], device c
   }
 }
 
+// Batched verify fast path (full-scan layers 2, 8, 14, 20): reads each 64-key tile of ikey ONCE into TG memory Kg
+// and scores all n tokens (n <= 8) with the exact same matmul2d(32,64,128) op & head-sum order as attn_idx_score_dec2.
+// Cuts ikey DRAM traffic n-fold (4x-8x) while staying 0-ULP bit-exact!
+struct AttnIdxDec2NArgs {
+  int start, n, ratio, nvirt, tiles_per_tg, cand_src, krows, qrows;
+  int sc_stride, bsc_stride;
+};
+kernel void attn_idx_score_dec2_n(device half* Qi [[buffer(0)]], device const float* wq [[buffer(1)]],
+                                  device const half* ikey [[buffer(2)]], device float* scores [[buffer(3)]],
+                                  device float* bscores [[buffer(4)]], device atomic_uint* hist [[buffer(5)]],
+                                  constant AttnIdxDec2NArgs& a [[buffer(6)]],
+                                  uint tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup half Kg[64 * ATTN_ID];
+  threadgroup float T[ATTN_IH * 64];
+  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Qi, dextents<int32_t, 2>(ATTN_ID, a.qrows));
+  auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Kg, dextents<int32_t, 2>(ATTN_ID, 64));
+  constexpr auto desc = matmul2d_descriptor(ATTN_IH, 64, ATTN_ID, false, true, false);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  for (int tt = 0; tt < a.tiles_per_tg; tt++) {
+    const int k0 = (int(tg) * a.tiles_per_tg + tt) * 64;
+    if (k0 >= a.nvirt) break;
+    {  // 1x cooperative DRAM read of 64 keys x 128 dims into TG memory for all n tokens
+      int kl = t >> 1, part = t & 1, key = k0 + kl;
+      threadgroup uint4* dst = (threadgroup uint4*)(Kg + kl * ATTN_ID + part * 64);
+      if (key < a.nvirt) {
+        device const uint4* src = (device const uint4*)(ikey + (size_t)key * ATTN_ID + part * 64);
+        for (int j = 0; j < 8; j++) dst[j] = src[j];
+      } else {
+        for (int j = 0; j < 8; j++) dst[j] = uint4(0);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int q = 0; q < a.n; q++) {
+      auto mA = tA.template slice<ATTN_ID, ATTN_IH>(0, q * ATTN_IH);
+      auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(tB), float>();
+      for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
+      op.run(mA, tB, cT);
+      device const float* wq_q = wq + q * ATTN_IH;
+      for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+          auto id = cT.get_multidimensional_index(i);
+          T[id[1] * 64 + id[0]] = max(cT[i], 0.0f) * wq_q[id[1]];
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (t < 64) {
+        float s = 0;
+        for (int h = 0; h < ATTN_IH; h++) s += T[h * 64 + t];
+        const int key = k0 + t;
+        const int len_q = (a.start + q + 1) / a.ratio;
+        const bool valid = key < len_q;
+        float sc = valid ? s : -INFINITY;
+        if (valid) scores[(size_t)q * a.sc_stride + key] = sc;
+        const uint bin = attn_fkey(sc) >> 20;
+        const bool is_z = valid && (sc == 0.0f);
+        const uint zmask = uint(simd_vote::vote_t(simd_ballot(is_z)));
+        if (is_z) {
+          if (uint(t & 31) == ctz(zmask))
+            atomic_fetch_add_explicit(&hist[(size_t)q * 8192 + bin], popcount(zmask), memory_order_relaxed);
+        } else if (valid) {
+          atomic_fetch_add_explicit(&hist[(size_t)q * 8192 + bin], 1u, memory_order_relaxed);
+        }
+        if (a.cand_src) {
+          const int nblocks_q = (len_q + 7) / 8;
+          float bm = sc;
+          bm = max(bm, simd_shuffle_xor(bm, 1)); bm = max(bm, simd_shuffle_xor(bm, 2)); bm = max(bm, simd_shuffle_xor(bm, 4));
+          const int b = key >> 3;
+          if (b == (len_q - 1) / 8) bm = INFINITY;
+          if ((t & 7) == 0 && b < nblocks_q) {
+            bscores[(size_t)q * a.bsc_stride + b] = bm;
+            atomic_fetch_add_explicit(&hist[(size_t)q * 8192 + 4096 + (attn_fkey(bm) >> 20)], 1u, memory_order_relaxed);
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
 // threshold bin from a 4096-bin histogram (descending): largest b0 with count(bins >= b0) >= k (or 0 if total <= k).
 // 256 threads, 16 bins each. Returns b0 and count of elements in bins > b0 via tmp.
 inline void attn_hist_threshold(device const uint* hist, int k, threadgroup uint* tmp, ushort t, ushort sg, ushort ln,

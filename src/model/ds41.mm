@@ -322,11 +322,13 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   ExpertLayout layout = ExpertLayout::from_gguf(*g_);
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
   const uint64_t planned = (uint64_t)(env_f("MACSEEK_PLANNED_GB", 2.0) * 1073741824.0);  // lazy prefill scratch + transients
-  const uint64_t headroom = (uint64_t)(env_f("MACSEEK_HEADROOM_GB", 3.5) * 1073741824.0);
-  const uint64_t cap = (uint64_t)(env_f("MACSEEK_ARENA_CAP_GB", 48.0) * 1073741824.0);
+  const uint64_t headroom = (uint64_t)(env_f("MACSEEK_HEADROOM_GB", 3.0) * 1073741824.0);
+  const uint64_t cap = (uint64_t)(env_f("MACSEEK_ARENA_CAP_GB", 45.5) * 1073741824.0);
+  const double env_arena_gb = env_f("MACSEEK_ARENA_GB", 0.0);
+  const bool explicit_arena = (o.arena_gb > 0) || (env_arena_gb > 0.0);
   // memory freed by a process that just exited takes a few seconds to show up: settle only if we are below cap
   MemStatus ms0 = mem_status();
-  if (o.arena_gb <= 0 && ms0.available < planned + headroom + cap) {
+  if (!explicit_arena && ms0.available < planned + headroom + cap) {
     for (int i = 0; i < 40; i++) {
       usleep(250000);
       MemStatus m1 = mem_status();
@@ -335,10 +337,12 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       if (settled && i >= 3) break;
     }
   }
-  uint64_t arena = o.arena_gb > 0 ? (uint64_t)(o.arena_gb * 1073741824.0) : recommend_arena_bytes(planned, headroom, cap);
+  uint64_t arena = o.arena_gb > 0 ? (uint64_t)(o.arena_gb * 1073741824.0)
+                                  : (env_arena_gb > 0.0 ? (uint64_t)(env_arena_gb * 1073741824.0)
+                                                        : recommend_arena_bytes(planned, headroom, cap));
   // Respect GPU recommended working set (60 GiB budget when iogpu.wired_limit_mb=62259)
   const uint64_t gpu_budget = (uint64_t)(env_f("MACSEEK_GPU_BUDGET_GB", 60.0) * 1073741824.0);
-  if (o.arena_gb <= 0 && ms0.self_footprint + planned < gpu_budget) {
+  if (!explicit_arena && ms0.self_footprint + planned < gpu_budget) {
     arena = std::min(arena, gpu_budget - ms0.self_footprint - planned);
   }
   co.arena_bytes = arena;
@@ -768,7 +772,9 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     id<MTLDevice> dev = (__bridge id<MTLDevice>)Device::get().device();
     static id<MTLSharedEvent> rdy = [dev newSharedEvent];
     static id<MTLSharedEvent> go = [dev newSharedEvent];
+    static id<MTLSharedEvent> go_dn = [dev newSharedEvent];
     static id<MTLSharedEvent> eng_ev = [dev newSharedEvent];
+    static const bool dec_two_phase = env_int("MACSEEK_DEC_TWOPHASE", 1) != 0;
     static id<MTLFence> f_eng = [dev newFence];
     static uint64_t tb = 0, eng_seq = 0;
     uint64_t b0 = 0, ev_eng = 0;
@@ -821,7 +827,9 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         encode_dec_attn_side(E, dc, l, pos_val, true, dsync == 2);
         const auto& lay = cache_->layout().layers[l];
         const Buffer tl = P.tbl.sub((size_t)l * tbl_stride, 6 * 3 * 8);
-        DecSync ds; ds.rdy = (__bridge void*)rdy; ds.go = (__bridge void*)go; ds.value_base = b0_val; ds.mode = dsync;
+        DecSync ds; ds.rdy = (__bridge void*)rdy; ds.go = (__bridge void*)go;
+        ds.go_dn = (dec_two_phase && dsync == 2) ? (__bridge void*)go_dn : nullptr;
+        ds.value_base = b0_val; ds.mode = dsync;
         encode_dec_moe_table(E, dc, l, (QType)(int)lay.mat[0].type, (QType)(int)lay.mat[2].type, tl, arena, ds);
       }
       dec_bg_flush(E, dc, -1);   // engram_bg: no-op with the default plan
@@ -920,6 +928,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       if (dsync != 0 && !lease.ticket) {
         // all hits: release the GPU first, then cancel stale prefetches + predict/prefetch next layer
         go.signaledValue = b0 + 1 + l;
+        if (dec_two_phase && dsync == 2) go_dn.signaledValue = b0 + 1 + l;
         if (pf_cancel) cache_->cancel_unused_prefetches(l);
         if (l == 0 && l0_pred_on && !tforce && (uint32_t)toks[0] < P.l0_tab.size()) {
           auto& ent = P.l0_tab[(uint32_t)toks[0]];
@@ -939,8 +948,16 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         if (pred_bias_alpha > 0.f) P.pred_adapt.update_bias(l, (const float*)P.asc.router_logits.cpu(), pred_bias_alpha);
         if (pred_track) P.pred_adapt.update(l, rids_cur);
         if (pf) prefetch_predicted(l);   // misses: issue the prefetch before blocking on the demand reads
-        if (lease.ticket) lease.wait();
-        go.signaledValue = b0 + 1 + l;
+        if (dec_two_phase && dsync == 2 && lease.ticket) {
+          lease.wait_gu();
+          go.signaledValue = b0 + 1 + l;
+          lease.wait();
+          go_dn.signaledValue = b0 + 1 + l;
+        } else {
+          if (lease.ticket) lease.wait();
+          go.signaledValue = b0 + 1 + l;
+          if (dec_two_phase && dsync == 2) go_dn.signaledValue = b0 + 1 + l;
+        }
       }
       leases.push_back(std::move(lease));
       exp_ms += tx.ms();
@@ -1773,7 +1790,8 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
       arch::encode_router_fused_n(e, V.x, bf16 ? L.gate_inp_bf16 : L.gate_inp.b, L.bias.b, V.rids, V.rw, n, P.asc, bf16);
       if (pred_on && l + 1 < cfg_.n_layers && !P.pred_w.empty()) {
         const W& pg = P.pred_w[l + 1];
-        q::encode_matvec_exact_n(e, pg.t, pg.b, pg.rows, pg.cols, V.x, V.plog, n);
+        // Prefetch-only Q8_0 router (never affects output): q_mvn (ks=1) beats ks=16 virtual-ks by ~0.5 ms/step.
+        q::encode_matvec_n(e, pg.t, pg.b, pg.rows, pg.cols, V.x, V.plog, n);
       }
     }
 
@@ -1932,7 +1950,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
           if ((uint32_t)toks[t] >= P.l0_tab.size()) continue;
           auto& ent = P.l0_tab[(uint32_t)toks[t]];
           ent.tok = toks[t];
-          for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)rids[t * 6 + k];
+          for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)layer_rids[l][t * 6 + k];
         }
       }
       if (pred_bias_alpha > 0.f) P.pred_adapt.update_bias(l, (const float*)P.asc.router_logits.cpu(), pred_bias_alpha);

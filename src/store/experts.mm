@@ -59,7 +59,7 @@ ExpertCacheOptions ExpertCacheOptions::from_env() {
   double gb = env_f("MACSEEK_ARENA_GB", 0);
   if (gb > 0) o.arena_bytes = (size_t)(gb * (1ull << 30));
   o.io_threads = (int)env_int("MACSEEK_IO_THREADS", o.io_threads);
-  long ck = env_int("MACSEEK_READ_CHUNK_KB", -1);
+  long ck = env_int("MACSEEK_READ_CHUNK_KB", 384);
   if (ck >= 0) o.read_chunk = (size_t)ck << 10;
   o.align = (uint32_t)env_int("MACSEEK_IO_ALIGN", o.align);
   o.stats_path = env_str("MACSEEK_ROUTING_STATS", "");

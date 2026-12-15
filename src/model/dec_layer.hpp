@@ -101,6 +101,7 @@ inline Buffer dec_cur_h(const DecCtx& c) { return c.hcur ? c.B.h2 : c.B.h; }
 struct DecSync {
   void* rdy = nullptr;
   void* go = nullptr;
+  void* go_dn = nullptr;   // optional two-phase: wait go_dn between routed gate+up and routed down
   uint64_t value_base = 0;
   int mode = 2;
 };

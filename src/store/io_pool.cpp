@@ -106,9 +106,18 @@ void IoPool::run(int id) {
       idle_--;
       if (stop_ && q_[0].empty() && q_[1].empty()) { cv_.notify_all(); break; }
       auto& q = !q_[0].empty() ? q_[0] : q_[1];
-      r = q.front();
+      size_t pick = 0;
+      // Global gate+up-first priority within demand queue q_[0]: issue all tag==0 (gate+up) chunks across all miss
+      // experts in the layer before any expert's tag==1 (down) chunks, so wait_gu() fires as early as possible!
+      // (Keep FIFO on q_[1] prefetches so highest-ranked prefetch finishes completely before cancel.)
+      if (!q_[0].empty() && q.size() > 1 && q[0]->chunks[q[0]->next].tag != 0) {
+        for (size_t i = 1; i < q.size(); i++) {
+          if (q[i]->chunks[q[i]->next].tag == 0) { pick = i; break; }
+        }
+      }
+      r = q[pick];
       idx = r->next++;
-      if (r->next == r->chunks.size()) { r->queued = false; q.pop_front(); }
+      if (r->next == r->chunks.size()) { r->queued = false; q.erase(q.begin() + (ptrdiff_t)pick); }
       wake = idle_ > 0 && (!q_[0].empty() || !q_[1].empty());
     }
     if (wake) cv_.notify_one();   // pass the wake-up on (keeps the submitter's critical path at one wake)

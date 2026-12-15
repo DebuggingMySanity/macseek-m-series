@@ -285,3 +285,66 @@ inline bool attn_last_group(device atomic_uint* counter, uint n_groups, ushort t
   }
 ATTN_SPARSE_LC_KERNEL(attn_sparse_lc_h8, 1, 4)
 ATTN_SPARSE_LC_KERNEL(attn_sparse_lc_h16, 2, 8)
+
+// Batched 3D verify fused sparse attention + split-K combine: grid (kH/(8*HT), n, splits).
+// Scheduling (head_group, token) inside each split keeps the shared window + top-k KV rows hot in L2 across all n
+// tokens in one single dispatch per layer (160 -> 40 dispatches at K=4), bit-identical to n calls of attn_sparse_lc.
+#define ATTN_SPARSE_LC_N_KERNEL(NAME, HT, NSG)                                                                    \
+  kernel void NAME(device const float* q [[buffer(0)]], device const half* ring [[buffer(1)]],                     \
+                   device const half* chunk [[buffer(2)]], device const half* ckv [[buffer(3)]],                   \
+                   device const int* topk [[buffer(4)]], device const float* sinks [[buffer(5)]],                  \
+                   device const float2* tab [[buffer(6)]], device float* out [[buffer(7)]],                        \
+                   device float* part [[buffer(8)]], device float2* ml [[buffer(9)]],                              \
+                   constant AttnSparseArgs& a [[buffer(10)]], device atomic_uint* cnt [[buffer(11)]],              \
+                   coherent(device) device const float* part_c [[buffer(12)]],                                     \
+                   coherent(device) device const float2* ml_c [[buffer(13)]],                                      \
+                   uint3 tg [[threadgroup_position_in_grid]],                                                      \
+                   ushort t [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],         \
+                   ushort ln [[thread_index_in_simdgroup]]) {                                                      \
+    threadgroup half Ks[16 * ATTN_LDK];                                                                            \
+    threadgroup float Sp[NSG * 8 * HT * 16];                                                                       \
+    threadgroup half Ps[8 * HT * 16];                                                                              \
+    threadgroup float As[8 * HT], Ms[8 * HT], Ls[8 * HT];                                                          \
+    threadgroup int vflag[16];                                                                                     \
+    threadgroup uint flag;                                                                                         \
+    const int qi = int(tg.y);                                                                                      \
+    const uint3 tg_impl = uint3(tg.x, tg.z, tg.y);                                                                 \
+    const size_t part_off = (size_t)qi * (size_t)a.splits * ATTN_H * ATTN_D;                                       \
+    const size_t ml_off = (size_t)qi * (size_t)a.splits * ATTN_H;                                                  \
+    device atomic_uint* cnt_q = cnt + qi * 16 + tg.x;                                                              \
+    attn_sparse_impl<HT, NSG>(q, ring, chunk, ckv, topk, sinks, tab, out, part + part_off, ml + ml_off, a,         \
+                              tg_impl, t, sg, ln, Ks, Sp, Ps, As, vflag, Ms, Ls);                                  \
+    if (!attn_last_group(cnt_q, uint(a.splits), t, &flag)) return;                                                 \
+    if (t < 128) {                                                                                                 \
+      constexpr int HG = 8 * HT;                                                                                   \
+      const int hb = int(tg.x) * HG;                                                                               \
+      const int p = a.start + qi;                                                                                  \
+      coherent(device) device const float* pc = part_c + part_off;                                                 \
+      coherent(device) device const float2* mc = ml_c + ml_off;                                                    \
+      device float* out_q = out + (size_t)qi * ATTN_H * ATTN_D;                                                    \
+      for (int hh = 0; hh < HG; hh++) {                                                                            \
+        const int hgl = hb + hh;                                                                                   \
+        float sink = sinks[hgl];                                                                                   \
+        float M = sink;                                                                                            \
+        for (int s = 0; s < a.splits; s++) M = max(M, mc[s * ATTN_H + hgl].x);                                     \
+        float L = exp(sink - M);                                                                                   \
+        float4 acc = 0;                                                                                            \
+        for (int s = 0; s < a.splits; s++) {                                                                       \
+          float2 v = mc[s * ATTN_H + hgl];                                                                         \
+          float w = exp(v.x - M);                                                                                  \
+          L += w * v.y;                                                                                            \
+          acc += w * ((coherent(device) device const float4*)(pc + ((size_t)s * ATTN_H + hgl) * ATTN_D))[t];       \
+        }                                                                                                          \
+        float4 o = acc / L;                                                                                        \
+        if (t >= 112) {                                                                                            \
+          int pi = 2 * (t - 112);                                                                                  \
+          o.xy = attn_rot_inv(o.xy, tab[(size_t)p * 32 + pi]);                                                     \
+          o.zw = attn_rot_inv(o.zw, tab[(size_t)p * 32 + pi + 1]);                                                 \
+        }                                                                                                          \
+        ((device float4*)(out_q + (size_t)hgl * ATTN_D))[t] = o;                                                   \
+      }                                                                                                            \
+    }                                                                                                              \
+    if (t == 0) atomic_store_explicit(cnt_q, 0u, memory_order_relaxed);                                            \
+  }
+ATTN_SPARSE_LC_N_KERNEL(attn_sparse_lc_h8_n, 1, 4)
+ATTN_SPARSE_LC_N_KERNEL(attn_sparse_lc_h16_n, 2, 8)

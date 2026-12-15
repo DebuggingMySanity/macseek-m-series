@@ -18,6 +18,7 @@ struct QuantArgs { uint32_t n; int mode; };
 struct IdxDecArgs { int pos, len, nvirt, list_mode, actq, tiles_per_tg, cand_src; };
 struct TopkArgs { int n, k, list_mode; };
 struct IdxDec2Args { int pos, len, nvirt, actq, tiles_per_tg, cand_src, krows; };
+struct IdxDec2NArgs { int start, n, ratio, nvirt, tiles_per_tg, cand_src, krows, qrows, sc_stride, bsc_stride; };
 struct CompactArgs { int n, k, cap, per_tg; };
 struct FinalArgs { int n, k, list_mode; };
 struct IdxQArgs { int start, n, actq; };
@@ -99,7 +100,7 @@ void init(State& s, const Options& o) {
     s.ikey[i] = d.alloc((size_t)(s.cap[i] + kRowPad) * kID * 2, "attn.ikey");
     s.cst[i] = d.alloc((size_t)2 * r * kD * 4, "attn.cstate");
   }
-  const int nmax = o.max_chunk, nq2 = (nmax + 1) / 2 * 2;
+  const int nmax = o.max_chunk, nq2 = std::max(8, (nmax + 1) / 2 * 2);
   const int max_blocks = (o.max_pos + kCandBS - 1) / kCandBS;
   s.mask_words = (max_blocks + 31) / 32;
   // Write-before-read scratch buffers don't need startup memset (OS zero-pages on demand, saving ~1 GiB RSS in decode).
@@ -313,6 +314,8 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   const bool lm = uses_cand(L), cs = is_cand_source(L);
   static void* p_dec2_l = Device::get().pipeline("attn_idx_score_dec2_list");
   static void* p_dec2 = Device::get().pipeline("attn_idx_score_dec2");
+  static void* p_dec2_n = Device::get().pipeline("attn_idx_score_dec2_n");
+  static void* p_qprep = Device::get().pipeline("attn_idx_qprep");
   static void* p_comp = Device::get().pipeline("attn_topk_compact");
   static void* p_fin = Device::get().pipeline("attn_topk_final");
   const size_t sc_stride = (size_t)(s.opt.max_pos + kRowPad) * 4;
@@ -324,27 +327,49 @@ void encode_index_verify(Enc& e, State& s, int L, const Buffer& iq, const Buffer
   const size_t cand_stride = (size_t)2 * s.opt.dec_cand_cap * 8;
   const int len0 = (start + 1) / r;
   if (s.opt.dec_fast_index && len0 > 0 && n <= 8) {
-    // Stage 1: score all n tokens concurrently into per-token scratch slices (1 barrier instead of n).
-    for (int t = 0; t < n; t++) {
-      const int pos = start + t;
-      const int len = (pos + 1) / r;
-      const int nblocks = (len + kCandBS - 1) / kCandBS;
-      const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
-      const int tpt = lm ? 4 : 16, tiles = (nvirt + 63) / 64;
-      const Buffer iq_t = iq.sub((size_t)t * kIH * kID * 4, (size_t)kIH * kID * 4);
-      const Buffer iw_t = iw.sub((size_t)t * kIH * 4, (size_t)kIH * 4);
-      const Buffer cand_t = s.cand_list.sub((size_t)t * kCandBlocks * 4, (size_t)kCandBlocks * 4);
-      const Buffer sc_t = s.dec_scores.sub((size_t)t * sc_stride, sc_stride);
-      const Buffer bsc_t = s.dec_bscores.sub((size_t)t * bsc_stride, bsc_stride);
-      const Buffer h_t = s.dec_hist.sub((size_t)t * hist_stride, hist_stride);
-      IdxDec2Args a{pos, len, nvirt, s.opt.actq ? 1 : 0, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad};
-      e.set_pipeline(lm ? p_dec2_l : p_dec2);
-      e.set_buffer(0, iq_t); e.set_buffer(1, iw_t); e.set_buffer(2, tab_of(s, L)); e.set_buffer(3, s.ikey[sl]);
-      e.set_buffer(4, sc_t);
-      if (lm) e.set_buffer(5, cand_t); else e.set_buffer(5, bsc_t);
-      e.set_buffer(6, h_t.sub(0, 4096 * 4));
-      e.set_buffer(7, h_t.sub(4096 * 4, 4096 * 4)); e.set_value(8, a);
+    // Stage 1: score all n tokens concurrently. On full-scan layers (2, 8, 14, 20), use batched attn_idx_score_dec2_n
+    // which reads each 64-key tile of ikey ONCE into TG memory for all n tokens (4x-8x less DRAM traffic, 0-ULP exact!).
+    static const bool batch_idx = env_int("MACSEEK_VERIFY_BATCH_IDX", 1) != 0;
+    if (!lm && batch_idx && n >= 2) {
+      IdxQArgs qa{start, n, s.opt.actq ? 1 : 0};
+      e.set_pipeline(p_qprep);
+      e.set_buffer(0, iq); e.set_buffer(1, iw); e.set_buffer(2, tab_of(s, L));
+      e.set_buffer(3, s.Qi); e.set_buffer(4, s.wq); e.set_value(5, qa);
+      e.dispatch_groups(n, 1, 1, 128);
+      e.barrier();
+      const int nvirt_max = (start + n) / r;
+      const int tpt = (int)env_int("MACSEEK_VERIFY_IDX_TPT", 4);
+      const int tiles = (nvirt_max + 63) / 64;
+      const int nq2 = std::max(8, (s.opt.max_chunk + 1) / 2 * 2);
+      IdxDec2NArgs a{start, n, r, nvirt_max, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad, nq2 * kIH,
+                     (int)(sc_stride / 4), (int)(bsc_stride / 4)};
+      e.set_pipeline(p_dec2_n);
+      e.set_buffer(0, s.Qi); e.set_buffer(1, s.wq); e.set_buffer(2, s.ikey[sl]);
+      e.set_buffer(3, s.dec_scores); e.set_buffer(4, s.dec_bscores);
+      e.set_buffer(5, s.dec_hist); e.set_value(6, a);
       e.dispatch_groups((tiles + tpt - 1) / tpt, 1, 1, 128);
+    } else {
+      for (int t = 0; t < n; t++) {
+        const int pos = start + t;
+        const int len = (pos + 1) / r;
+        const int nblocks = (len + kCandBS - 1) / kCandBS;
+        const int nvirt = lm ? std::min(nblocks, kCandBlocks) * kCandBS : len;
+        const int tpt = lm ? 4 : 16, tiles = (nvirt + 63) / 64;
+        const Buffer iq_t = iq.sub((size_t)t * kIH * kID * 4, (size_t)kIH * kID * 4);
+        const Buffer iw_t = iw.sub((size_t)t * kIH * 4, (size_t)kIH * 4);
+        const Buffer cand_t = s.cand_list.sub((size_t)t * kCandBlocks * 4, (size_t)kCandBlocks * 4);
+        const Buffer sc_t = s.dec_scores.sub((size_t)t * sc_stride, sc_stride);
+        const Buffer bsc_t = s.dec_bscores.sub((size_t)t * bsc_stride, bsc_stride);
+        const Buffer h_t = s.dec_hist.sub((size_t)t * hist_stride, hist_stride);
+        IdxDec2Args a{pos, len, nvirt, s.opt.actq ? 1 : 0, tpt, cs ? 1 : 0, s.cap[sl] + kRowPad};
+        e.set_pipeline(lm ? p_dec2_l : p_dec2);
+        e.set_buffer(0, iq_t); e.set_buffer(1, iw_t); e.set_buffer(2, tab_of(s, L)); e.set_buffer(3, s.ikey[sl]);
+        e.set_buffer(4, sc_t);
+        if (lm) e.set_buffer(5, cand_t); else e.set_buffer(5, bsc_t);
+        e.set_buffer(6, h_t.sub(0, 4096 * 4));
+        e.set_buffer(7, h_t.sub(4096 * 4, 4096 * 4)); e.set_value(8, a);
+        e.dispatch_groups((tiles + tpt - 1) / tpt, 1, 1, 128);
+      }
     }
     e.barrier();
     // Stage 2: compact all n tokens concurrently.
@@ -678,6 +703,8 @@ void encode_sparse_verify(Enc& e, State& s, int L, const Buffer& q, const Buffer
   static void* p_sp_h16 = Device::get().pipeline("attn_sparse_h16");
   static void* p_sp_lc8 = Device::get().pipeline("attn_sparse_lc_h8");
   static void* p_sp_lc16 = Device::get().pipeline("attn_sparse_lc_h16");
+  static void* p_sp_lc8_n = Device::get().pipeline("attn_sparse_lc_h8_n");
+  static void* p_sp_lc16_n = Device::get().pipeline("attn_sparse_lc_h16_n");
   static void* p_comb = Device::get().pipeline("attn_sparse_combine");
   const int rps = std::max(16, s.opt.dec_rows_split / 16 * 16);
   const int splits = (R + rps - 1) / rps;
@@ -687,7 +714,20 @@ void encode_sparse_verify(Enc& e, State& s, int L, const Buffer& q, const Buffer
   const int max_splits = (kWin + kTopk + 15) / 16;
   const size_t part_stride = (size_t)max_splits * kH * kD * 4;
   const size_t ml_stride = (size_t)max_splits * kH * 8;
-  // Concurrent across all n tokens (each token uses its own part/ml/dec_cnt slice; 1 barrier instead of n).
+  static const bool batch_sp = env_int("MACSEEK_VERIFY_BATCH_SP", 1) != 0;
+  if (lc && batch_sp && n >= 2 && n <= 8) {
+    // Single 3D dispatch (head_groups, n, splits): schedules all n tokens on the same KV split together for L2 reuse!
+    SparseArgs a{start, n, start, ntop, splits, rps, scale};
+    e.set_pipeline(hg == 16 ? p_sp_lc16_n : p_sp_lc8_n);
+    e.set_buffer(0, q); e.set_buffer(1, s.win[L]); e.set_buffer(2, chunk_kv); e.set_buffer(3, ckv);
+    e.set_buffer(4, s.topk); e.set_buffer(5, sinks); e.set_buffer(6, tab_of(s, L)); e.set_buffer(7, out);
+    e.set_buffer(8, s.part); e.set_buffer(9, s.ml); e.set_value(10, a);
+    e.set_buffer(11, s.dec_cnt); e.set_buffer(12, s.part); e.set_buffer(13, s.ml);
+    e.dispatch_groups(kH / hg, n, splits, hg == 16 ? 256 : 128);
+    e.barrier();
+    return;
+  }
+  // Fallback / single-token / split-combine path
   for (int t = 0; t < n; t++) {
     const int pos = start + t;
     const Buffer q_t = q.sub((size_t)t * kH * kD * 4, (size_t)kH * kD * 4);

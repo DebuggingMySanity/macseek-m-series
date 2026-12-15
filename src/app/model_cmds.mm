@@ -182,14 +182,17 @@ int cmd_bench(int argc, char** argv) {
       (void)tok_after_warm;
     }
   }
-  // --spec K: live end-to-end bit-exact speculative decoding with 4-tier PPM/occurrence-chained SpecDrafter
+  // --spec K: live end-to-end bit-exact speculative decoding with 6-tier PPM/occurrence/resync/byte SpecDrafter
   const int spk = std::stoi(arg(argc, argv, "--spec", "0"));
   if (spk >= 2 && spk <= 8) {
     m.warmup_verify(spk);
     load();
+    std::string tk_err;
+    auto tk_obj = ms::tok::Tokenizer::load_from_gguf(ms::tok::default_gguf_path(), &tk_err);
     ms::ds41::SpecDrafter::Options so; so.max_k = spk;
     so.use_bigram = std::stoi(arg(argc, argv, "--spec-bigram", "1")) != 0;
-    ms::ds41::SpecDrafter drafter(so);
+    so.use_byte = std::stoi(arg(argc, argv, "--spec-byte", "1")) != 0;
+    ms::ds41::SpecDrafter drafter(so, tk_obj.get());
     int idx_n = std::min((int)corpus.size(), depth);
     if (idx_n > 0) drafter.observe(corpus.data(), idx_n, false);
     drafter.mark_prompt_end();
@@ -197,7 +200,9 @@ int cmd_bench(int argc, char** argv) {
     float last_m = -1.f;
     for (int i = 0; i < warm; i++) {
       drafter.observe_one(tk, true, last_m);
+      ms::Timer tw;
       tk = m.decode(tk);
+      drafter.record_step(1, 1, tw.ms(), 0);
       last_m = m.last_margin();
     }
     m.profile().reset();
@@ -244,12 +249,12 @@ int cmd_bench(int argc, char** argv) {
       vh = (vh ^ (uint32_t)gen[i]) * 1099511628211ull;
     }
     fprintf(stderr, "spec K=%d: %d/%d exact (hash %016llx vs %016llx) | %.3f tok/s (%.2f ms/tok, base %.3f tok/s, %.2fx) | "
-            "steps %d (spec %d) | drafts %ld/%ld (%.1f%%) | S4+ %ld/%ld S3 %ld/%ld Rs %ld/%ld Tri %ld/%ld Bi %ld/%ld | C[1,2,4,6]=%.1f,%.1f,%.1f,%.1f\n",
+            "steps %d (spec %d) | drafts %ld/%ld (%.1f%%) | S4+ %ld/%ld S3 %ld/%ld Rs %ld/%ld By %ld/%ld Tri %ld/%ld Bi %ld/%ld | C[1,2,4,6]=%.1f,%.1f,%.1f,%.1f\n",
             spk, nd - mis, nd, (unsigned long long)vh, (unsigned long long)th,
             nd / (ms_tot / 1e3), ms_tot / nd, nd / dec_s, (nd / (ms_tot / 1e3)) / (nd / dec_s),
             steps, spec_steps, drafts_acc, drafts_prop, drafts_prop ? 100.0 * drafts_acc / drafts_prop : 0.0,
             drafter.tier_hits(1), drafter.tier_props(1), drafter.tier_hits(2), drafter.tier_props(2),
-            drafter.tier_hits(5), drafter.tier_props(5),
+            drafter.tier_hits(5), drafter.tier_props(5), drafter.tier_hits(6), drafter.tier_props(6),
             drafter.tier_hits(3), drafter.tier_props(3), drafter.tier_hits(4), drafter.tier_props(4),
             drafter.cost_ms(1), drafter.cost_ms(2), drafter.cost_ms(4), drafter.cost_ms(6));
     // Also run a warm n=1 bracket right after --spec so warm-cache comparison is 100% fair!
