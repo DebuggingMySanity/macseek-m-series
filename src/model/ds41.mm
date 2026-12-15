@@ -686,16 +686,38 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     }
     dbg_pt(E, l, 0, P.x, 5120);
     // ---- attention projections ----
-    linear(E, L.q_a, P.x, P.qa, n);
-    linear(E, L.kv, P.x, P.kv, n);
     const bool kvsrc = cfg_.is_kv_source(l), idxsrc = cfg_.is_index_source(l);
-    if (kvsrc) { linear(E, L.c_kv, P.x, P.ckv, n); if (L.c_gate) linear(E, L.c_gate, P.x, P.cgate, n); }
-    if (idxsrc) linear(E, L.idx_proj, P.x, P.iw, n);
-    E.barrier();
-    arch::encode_rmsnorm(E, P.qa, L.q_a_norm.b, P.qrn, n, 1280, cfg_.norm_eps); E.barrier();
-    linear(E, L.q_b, P.qrn, P.q, n);
-    if (idxsrc) linear(E, L.idx_qb, P.qrn, P.iq, n);
-    E.barrier();
+    static const bool pf_x16 = env_int("MACSEEK_PF_X16", 1) != 0;
+    if (pf_x16 && n > mvn_max()) {
+      // Convert P.x once into dead P.aout scratch (40 MB vs 512 MB; P.aout unused until attn::encode_layer below)
+      // instead of 2-5x via linear()->encode_matmul's shared mm_scratch + barriers.
+      const Buffer x16 = P.aout.sub(0, (size_t)n * 5120 * 2);
+      q::encode_f32_to_f16(E, P.x, x16, (size_t)n * 5120); E.barrier();
+      q::encode_matmul_h(E, L.q_a.t, L.q_a.b, L.q_a.rows, L.q_a.cols, x16, P.qa, n);
+      q::encode_matmul_h(E, L.kv.t, L.kv.b, L.kv.rows, L.kv.cols, x16, P.kv, n);
+      if (kvsrc) {
+        q::encode_matmul_h(E, L.c_kv.t, L.c_kv.b, L.c_kv.rows, L.c_kv.cols, x16, P.ckv, n);
+        if (L.c_gate) q::encode_matmul_h(E, L.c_gate.t, L.c_gate.b, L.c_gate.rows, L.c_gate.cols, x16, P.cgate, n);
+      }
+      if (idxsrc) q::encode_matmul_h(E, L.idx_proj.t, L.idx_proj.b, L.idx_proj.rows, L.idx_proj.cols, x16, P.iw, n);
+      E.barrier();
+      arch::encode_rmsnorm(E, P.qa, L.q_a_norm.b, P.qrn, n, 1280, cfg_.norm_eps); E.barrier();
+      const Buffer qrn16 = P.aout.sub(0, (size_t)n * 1280 * 2);
+      q::encode_f32_to_f16(E, P.qrn, qrn16, (size_t)n * 1280); E.barrier();
+      q::encode_matmul_h(E, L.q_b.t, L.q_b.b, L.q_b.rows, L.q_b.cols, qrn16, P.q, n);
+      if (idxsrc) q::encode_matmul_h(E, L.idx_qb.t, L.idx_qb.b, L.idx_qb.rows, L.idx_qb.cols, qrn16, P.iq, n);
+      E.barrier();
+    } else {
+      linear(E, L.q_a, P.x, P.qa, n);
+      linear(E, L.kv, P.x, P.kv, n);
+      if (kvsrc) { linear(E, L.c_kv, P.x, P.ckv, n); if (L.c_gate) linear(E, L.c_gate, P.x, P.cgate, n); }
+      if (idxsrc) linear(E, L.idx_proj, P.x, P.iw, n);
+      E.barrier();
+      arch::encode_rmsnorm(E, P.qa, L.q_a_norm.b, P.qrn, n, 1280, cfg_.norm_eps); E.barrier();
+      linear(E, L.q_b, P.qrn, P.q, n);
+      if (idxsrc) linear(E, L.idx_qb, P.qrn, P.iq, n);
+      E.barrier();
+    }
     attn::LayerIO io; io.layer = l; io.q = P.q; io.kv = P.kv; io.kv_norm = L.kv_norm.b; io.sinks = L.sinks.b; io.out = P.aout;
     if (kvsrc) { io.c_kv = P.ckv; io.c_gate = L.c_gate ? P.cgate : Buffer{}; io.c_norm = L.c_norm.b; io.idx_wk = L.idx_k.b; io.idx_knorm = L.idx_knorm.b; }
     if (idxsrc) { io.idx_q = P.iq; io.idx_w = P.iw; }
@@ -775,6 +797,10 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     }
   };
   bool head_done = false;
+  std::unique_ptr<Enc> e_cb1;
+  std::unique_ptr<Enc> prev_moe_tail;
+  static id<MTLEvent> pchain = [(__bridge id<MTLDevice>)Device::get().device() newEvent];
+  static uint64_t pval = 0;
   // Each layer's expert-address table gets its own 1 KB (MACSEEK_TBL_STRIDE): with a packed table the GPU's read of
   // layer l's entries can pull the head of layer l+1's entries (same cache line) into its caches BEFORE the CPU has
   // written them -> stale expert addresses under timing pressure (observed: wrong output under GPU contention).
@@ -831,8 +857,9 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       e->set_pipeline(pso_dbg); e->set_buffer(0, src); e->set_buffer(1, P.dbg.sub((size_t)slot * 5120 * 4, 5120 * 4));
       e->set_value(2, cnt); e->dispatch_threads(cnt, 1, 1, 256); e->barrier();
     };
-    auto encode_dmod_layers = [&](Enc& E, DecCtx& dc, int pos_val, uint64_t b0_val, uint64_t ev_eng_val, const Buffer& erow_dec) {
-  for (int l = 0; l < cfg_.n_layers; l++) {
+    auto encode_dmod_layers = [&](Enc& E, DecCtx& dc, int pos_val, uint64_t b0_val, uint64_t ev_eng_val, const Buffer& erow_dec,
+                                  int l_begin, int l_end) {
+      for (int l = l_begin; l < l_end; l++) {
         if (dec_engram_overlap && l == cfg_.engram_layers[0]) {
           [ce_of(E) updateFence:f_eng];
           E.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:eng_ev value:ev_eng_val]; });
@@ -847,13 +874,24 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         ds.value_base = b0_val; ds.mode = dsync;
         encode_dec_moe_table(E, dc, l, (QType)(int)lay.mat[0].type, (QType)(int)lay.mat[2].type, tl, arena, ds);
       }
-      dec_bg_flush(E, dc, -1);   // engram_bg: no-op with the default plan
+      if (l_end == cfg_.n_layers) dec_bg_flush(E, dc, -1);   // engram_bg: no-op with the default plan
     };
+    static id<MTLEvent> dchain = [dev newEvent];
+    static uint64_t dchain_seq = 0;
+    static const bool dec_2cb_on = env_int("MACSEEK_DEC_2CB", 1) != 0;
+    const bool do_dec_2cb = !can_use_pre && use_dmod && !dbg_path && dec_2cb_on && cfg_.n_layers > 2;
+    uint64_t dc_val = 0;
     if (can_use_pre) {
       e = std::move(P.pre.enc);
       P.pre.pos = -1;
     } else if (use_dmod && !dbg_path) {
-      encode_dmod_layers(*e, dctx, start, b0, ev_eng, P.erow.sub(0, 2 * 24 * eng_rb));
+      if (do_dec_2cb) {
+        encode_dmod_layers(*e, dctx, start, b0, ev_eng, P.erow.sub(0, 2 * 24 * eng_rb), 0, 2);
+        dc_val = ++dchain_seq;
+        e->between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeSignalEvent:dchain value:dc_val]; });
+      } else {
+        encode_dmod_layers(*e, dctx, start, b0, ev_eng, P.erow.sub(0, 2 * 24 * eng_rb), 0, cfg_.n_layers);
+      }
     } else {
   for (int l = 0; l < cfg_.n_layers; l++) {
         LayerW& L = P.L[l];
@@ -903,7 +941,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       }
       if (use_dmod) dec_bg_flush(*e, dctx, -1);   // engram_bg: no-op with the default plan
     }
-    encode_head(*e);
+    if (!do_dec_2cb) encode_head(*e);
     head_done = true;
     std::vector<int32_t> dbg_ids;
     prof_.encode_ms += tenc.ms();
@@ -982,6 +1020,16 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       }
       leases.push_back(std::move(lease));
       exp_ms += tx.ms();
+      if (do_dec_2cb && l == 0) {
+        // Encode & commit CB2 (L2..L39 + head) in parallel with GPU executing L0 RoutedDown + 2x engram_kv + L1!
+        auto e2 = std::make_unique<Enc>();
+        e2->between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:dchain value:dc_val]; });
+        encode_dmod_layers(*e2, dctx, start, b0, ev_eng, P.erow.sub(0, 2 * 24 * eng_rb), 2, cfg_.n_layers);
+        encode_head(*e2);
+        e2->commit();
+        e_cb1 = std::move(e);
+        e = std::move(e2);
+      }
     }
     // Pre-encode next decode token's body (embed + layers 0..39) during the ~2.1 ms GPU tail (layer 39 routed MoE + head).
     // Does not mutate any shared GPU buffer contents; only records Metal commands for pos = start + 1.
@@ -998,7 +1046,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       dc_next.bg[0] = {}; dc_next.bg[1] = {};
       const Buffer erow_next = P.erow_b[0].sub(0, 2 * 24 * eng_rb);
       if (!dec_engram_overlap) encode_dec_prologue(*pe, dc_next, erow_next);
-      encode_dmod_layers(*pe, dc_next, start + 1, b0_next, ev_eng_next, erow_next);
+      encode_dmod_layers(*pe, dc_next, start + 1, b0_next, ev_eng_next, erow_next, 0, cfg_.n_layers);
       P.pre.enc = std::move(pe);
       P.pre.pos = start + 1;
       P.pre.b0 = b0_next;
@@ -1130,6 +1178,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     e->wait();
     wait_ms += tw.ms();
     gpu_ms += e->gpu_ms();
+    if (prev_moe_tail) { prev_moe_tail->wait(); moe_gpu_ms += prev_moe_tail->gpu_ms(); prev_moe_tail.reset(); }
 
     // ---- MoE ----
     Timer tx;
@@ -1201,8 +1250,6 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       route_ms += troute.ms();
       experts_used += (long)used.size(); groups_run += ngroups;
       std::vector<ExpertLease> leases(ngroups);
-      static id<MTLEvent> pchain = [(__bridge id<MTLDevice>)Device::get().device() newEvent];
-      static uint64_t pval = 0;
       std::vector<std::unique_ptr<Enc>> encs(ngroups);
       auto group_ids = [&](int gi) { return std::vector<int>(used.begin() + gi * G, used.begin() + std::min((int)used.size(), (gi + 1) * G)); };
       static const bool pf_pin_l = env_int("MACSEEK_PF_PIN", 1) != 0;
@@ -1269,12 +1316,18 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         eg.commit();
         (void)total;
       }
-      for (auto& x : encs) if (x) { x->wait(); moe_gpu_ms += x->gpu_ms(); }
+      static const bool pf_overlap = env_int("MACSEEK_PF_OVERLAP", 1) != 0;
+      const bool do_ov = pf_overlap && !dbg_pf && ngroups > 0;
+      const int wait_lim = do_ov ? ngroups - 1 : ngroups;
+      for (int gi = 0; gi < wait_lim; gi++) if (encs[gi]) { encs[gi]->wait(); moe_gpu_ms += encs[gi]->gpu_ms(); }
       if (pf_pin_l && pf_pin_bal_l && n >= 1024) {
         pinned_ += cache_->pin_layer_resident(l, pf_pin_pl_l, pf_pin_min_l);
       }
-      if (ngroups == 0) { /* impossible: every token routes to 6 experts */ }
       e = std::make_unique<Enc>();
+      if (do_ov) {
+        prev_moe_tail = std::move(encs[ngroups - 1]);
+        e->between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:pchain value:pval]; });
+      }
     }
     exp_ms += tx.ms();
   }
@@ -1288,6 +1341,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   e->wait();
   wait_ms += tw.ms();
   gpu_ms += e->gpu_ms();
+  if (e_cb1) { e_cb1->wait(); gpu_ms += e_cb1->gpu_ms(); e_cb1.reset(); }
+  if (prev_moe_tail) { prev_moe_tail->wait(); moe_gpu_ms += prev_moe_tail->gpu_ms(); prev_moe_tail.reset(); }
   if (!P.cache_flushed) { Device::get().flush_shader_cache(); P.cache_flushed = true; }
   if (topk_out) {
     const int k = std::clamp(topk_k, 1, arch::kSampleK);
@@ -1420,15 +1475,32 @@ void Model::warmup_verify(int max_k) {
         d.pipeline(std::string("q_moe_down_s_b_") + qt + "_r2_n" + std::to_string(nt));
       }
     }
+    for (const char* qt : {"q4_0", "q8_0"}) {
+      if (nt == 2 || nt == 4) d.pipeline(std::string("q_mvn_") + qt + "_r2_n" + std::to_string(nt));
+    }
+  }
+  if (lim >= 5) {
+    d.pipeline("q_mvn_q4_0_r1_n8");
+    d.pipeline("q_mvn_q8_0_r1_n8");
   }
   for (const char* rq : {"iq1_s", "iq2_xxs"}) {
     d.pipeline(std::string("q_moe_gu_t_r_2d_") + rq + "_r2");
     d.pipeline(std::string("q_moe_gu_t_r_u1_") + rq + "_r2");
+    d.pipeline(std::string("q_moe_gu_t_r_u2_") + rq + "_r2");
     d.pipeline(std::string("q_moe_gu_t_r_uM_") + rq + "_r1");
     d.pipeline(std::string("q_moe_down_t_r_b_") + rq + "_r4");
   }
   d.pipeline("arch_router_fused_f32_n");
   d.pipeline("arch_router_fused_bf16_n");
+  d.pipeline("arch_hc_step_n");
+  d.pipeline("arch_hc_post_pre_n");
+  d.pipeline("attn_idx_score_dec2_n");
+  d.pipeline("attn_idx_score_dec2_list_n");
+  d.pipeline("attn_dec_cand_union_n");
+  d.pipeline("attn_topk_compact");
+  d.pipeline("attn_topk_final");
+  d.pipeline("attn_topk_compact_u");
+  d.pipeline("attn_topk_final_u");
 }
 
 int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out_margins, const float* draft_reach) {

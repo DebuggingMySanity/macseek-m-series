@@ -162,8 +162,16 @@ void encode_matvec_n(Enc& e, QType t, const Buffer& W, int rows, int cols, const
   if (groups > 1) while ((rows / groups) % (nr * nsg)) { if (nsg > 1) nsg /= 2; else nr /= 2; }
   QMvArgs args{(uint32_t)rows, (uint32_t)cols, (uint32_t)row_bytes(t, cols), (uint32_t)(rows / groups), (uint32_t)cols,
                accumulate ? 1u : 0u, 1u, (uint32_t)n, (uint32_t)(cols * groups), (uint32_t)rows};
-  std::string fn = std::string("q_mvn_") + kn + "_r" + std::to_string(nr) + "_n" + std::to_string(nt);
-  e.set_pipeline(fn.c_str());
+  static void* pso_mvn[40][3][4] = {};
+  const int ti = (int)t, ni = (nr >= 1 && nr <= 2) ? nr : 0;
+  const int nti = nt == 2 ? 0 : nt == 4 ? 1 : nt == 8 ? 2 : 3;
+  void* pso = (ti >= 0 && ti < 40 && ni > 0) ? pso_mvn[ti][ni][nti] : nullptr;
+  if (!pso) {
+    std::string fn = std::string("q_mvn_") + kn + "_r" + std::to_string(nr) + "_n" + std::to_string(nt);
+    pso = Device::get().pipeline(fn);
+    if (ti >= 0 && ti < 40 && ni > 0) pso_mvn[ti][ni][nti] = pso;
+  }
+  e.set_pipeline(pso);
   e.set_buffer(0, W); e.set_buffer(1, X); e.set_buffer(2, Y);
   e.set_value(3, args);
   const int ck = (32 / gpu_lpb(t)) * gpu_qk(t);
