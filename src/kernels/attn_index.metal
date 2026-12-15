@@ -105,13 +105,15 @@ inline void attn_select(thread const Src& src, int N, int k, threadgroup uint* h
 }
 
 // ascending bitonic sort of a[0..m) (pads with INT_MAX up to the next power of two <= cap)
+// Stages with j < 32 execute strictly inside each 32-lane simdgroup via simd_shuffle_xor (cuts barriers ~4x).
 inline void attn_sort_int(threadgroup int* a, int m, int cap, ushort tid) {
   int P = 1;
   while (P < m) P <<= 1;
   for (int i = m + tid; i < P; i += 1024) a[i] = INT_MAX;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (int k2 = 2; k2 <= P; k2 <<= 1)
-    for (int j = k2 >> 1; j > 0; j >>= 1) {
+  for (int k2 = 2; k2 <= P; k2 <<= 1) {
+    int j = k2 >> 1;
+    for (; j >= 32; j >>= 1) {
       for (int i = tid; i < P; i += 1024) {
         int ixj = i ^ j;
         if (ixj > i) {
@@ -122,6 +124,22 @@ inline void attn_sort_int(threadgroup int* a, int m, int cap, ushort tid) {
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    for (int base = 0; base < P; base += 1024) {
+      int i = base + int(tid);
+      if (i < P) {
+        int v = a[i];
+        bool up = (i & k2) == 0;
+        for (int jj = j; jj > 0; jj >>= 1) {
+          int other = simd_shuffle_xor(v, ushort(jj));
+          bool low = (i & jj) == 0;
+          bool want_min = (low == up);
+          v = want_min ? min(v, other) : max(v, other);
+        }
+        a[i] = v;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 }
 
 // ------------------------------------------------------------------------------------------------------------------

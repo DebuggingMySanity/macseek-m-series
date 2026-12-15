@@ -39,8 +39,13 @@ inline void arch_hc_tail(PPart part, PX x_out, device const float* norm_w,
   float rstd_h = rsqrt(red[24] / float(ARCH_HCD) + p.norm_eps);
   float rstd_x = rsqrt(red[25] / float(ARCH_DIM) + p.norm_eps);
   if (p.has_mixes && sg == 0) arch_hc_split(red, rstd_h, mix_out, scale, base, lane, p.iters, p.hc_eps, lane < 16);
-  if (p.has_pre)
-    for (uint d = tid; d < ARCH_DIM; d += T) x_out[d] = x_out[d] * rstd_x * norm_w[d];
+  if (p.has_pre) {
+    device const float4* nw4 = (device const float4*)norm_w;
+    for (uint d4 = tid; d4 < ARCH_DIM / 4; d4 += T) {
+      float4 v = ((coherent(device) device float4*)x_out)[d4];
+      ((coherent(device) device float4*)x_out)[d4] = v * rstd_x * nw4[d4];
+    }
+  }
 }
 
 // Decode step: grid = 5120 / T threadgroups (T in {128, 256, 512, 1024}); group g owns dims [g*T, g*T + T).
@@ -72,8 +77,8 @@ kernel void arch_hc_step(device const float* h_in [[buffer(0)]],
   const uint S = max(1u, p.row_splits), g = tgi / S, sp = tgi - g * S;
   const uint r0 = sp * ARCH_MIX / S, r1 = (sp + 1) * ARCH_MIX / S;
   const bool main_split = sp == 0;
-  const uint nv = T / 4;                 // float4 per copy in this chunk
-  const uint d0v = g * nv;               // chunk start in float4 units
+  const uint nv = (ARCH_DIM / 4) / p.n_groups;  // float4 per dim-chunk (decoupled from T so partials stay bit-identical)
+  const uint d0v = g * nv;                      // chunk start in float4 units
   float pre[4], post[4], comb[16];
   for (uint i = 0; i < 4; i++) { pre[i] = mix_prev[i]; post[i] = mix_prev[4 + i]; }
   for (uint i = 0; i < 16; i++) comb[i] = mix_prev[8 + i];

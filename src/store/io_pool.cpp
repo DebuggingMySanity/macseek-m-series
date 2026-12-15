@@ -57,6 +57,29 @@ void IoPool::promote(IoRequest* r) {
     if (it->get() == r) { IoRequestPtr p = *it; q_[1].erase(it); p->priority = 0; q_[0].push_back(std::move(p)); return; }
 }
 
+void IoPool::cancel(IoRequest* r) {
+  if (!r) return;
+  r->cancelled.store(true, std::memory_order_release);
+  IoRequestPtr done_req;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    if (r->queued && r->priority == 1) {
+      for (auto it = q_[1].begin(); it != q_[1].end(); ++it) {
+        if (it->get() == r) {
+          IoRequestPtr p = *it;
+          q_[1].erase(it);
+          p->queued = false;
+          const size_t skipped = p->chunks.size() - p->next;
+          p->next = p->chunks.size();
+          if (skipped > 0 && p->remaining.fetch_sub(skipped) == skipped) done_req = std::move(p);
+          break;
+        }
+      }
+    }
+  }
+  if (done_req && done_req->on_done) done_req->on_done(*done_req);
+}
+
 void IoPool::run(int id) {
   char name[32]; snprintf(name, sizeof name, "ms.io.%d", id);
   pthread_setname_np(name);
@@ -83,23 +106,25 @@ void IoPool::run(int id) {
       wake = idle_ > 0 && (!q_[0].empty() || !q_[1].empty());
     }
     if (wake) cv_.notify_one();   // pass the wake-up on (keeps the submitter's critical path at one wake)
-    const IoChunk& c = r->chunks[idx];
-    char* dst = c.dst ? c.dst : scratch;
-    if (!c.dst && c.len > sb) { fprintf(stderr, "io: chunk %u > scratch %zu\n", c.len, sb); abort(); }
-    long long got;
-    if (bounce && c.dst) {
-      if (c.len > bbn) {
-        if (bb) munmap(bb, bbn);
-        bbn = ((size_t)c.len + 16383) & ~(size_t)16383;
-        bb = (char*)mmap(nullptr, bbn, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-      }
-      got = pread_full(c.fd, bb, c.len, c.off);
-      if (got > 0) memcpy(dst, bb, (size_t)got);
-    } else got = pread_full(c.fd, dst, c.len, c.off);
-    if (got < 0) { r->errors++; perror("io pread"); }
-    else { r->bytes += (uint64_t)got; bytes_ += (uint64_t)got; }
-    reads_++;
-    if (r->on_chunk) r->on_chunk(*r, idx, dst, got);
+    if (!r->cancelled.load(std::memory_order_acquire)) {
+      const IoChunk& c = r->chunks[idx];
+      char* dst = c.dst ? c.dst : scratch;
+      if (!c.dst && c.len > sb) { fprintf(stderr, "io: chunk %u > scratch %zu\n", c.len, sb); abort(); }
+      long long got;
+      if (bounce && c.dst) {
+        if (c.len > bbn) {
+          if (bb) munmap(bb, bbn);
+          bbn = ((size_t)c.len + 16383) & ~(size_t)16383;
+          bb = (char*)mmap(nullptr, bbn, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        }
+        got = pread_full(c.fd, bb, c.len, c.off);
+        if (got > 0) memcpy(dst, bb, (size_t)got);
+      } else got = pread_full(c.fd, dst, c.len, c.off);
+      if (got < 0) { r->errors++; perror("io pread"); }
+      else { r->bytes += (uint64_t)got; bytes_ += (uint64_t)got; }
+      reads_++;
+      if (r->on_chunk) r->on_chunk(*r, idx, dst, got);
+    }
     if (r->remaining.fetch_sub(1) == 1 && r->on_done) r->on_done(*r);
   }
   munmap(scratch, sb);

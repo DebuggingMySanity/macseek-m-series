@@ -104,6 +104,41 @@ kernel void arch_router_fused(device const float* x [[buffer(0)]],
   arch_reset_counter(counter, tid);
 }
 
+// Decode: exact BF16-packed router matvec (for F32 weights whose low 16 bits are all zero) + top-6.
+// Halves router DRAM traffic (7.86 MB -> 3.93 MB/layer) while producing bit-identical float32 values and dot order.
+kernel void arch_router_fused_bf16(device const float* x [[buffer(0)]],
+                                   device const ushort* W [[buffer(1)]],
+                                   device const float* bias [[buffer(2)]],
+                                   coherent(device) device float* logits [[buffer(3)]],
+                                   device int* ids [[buffer(4)]],
+                                   device float* wts [[buffer(5)]],
+                                   device atomic_uint* counter [[buffer(6)]],
+                                   constant ArchRouterParams& p [[buffer(7)]],
+                                   uint g [[threadgroup_position_in_grid]],
+                                   ushort tid [[thread_position_in_threadgroup]],
+                                   ushort T [[threads_per_threadgroup]],
+                                   ushort sg [[simdgroup_index_in_threadgroup]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup uint flag;
+  const ushort nsg = T / 32;
+  const uint rows = ARCH_NEXP / p.n_groups;
+  device const float4* xv = (device const float4*)x;
+  for (uint r = sg; r < rows; r += nsg) {
+    uint e = g * rows + r;
+    device const ushort4* wr = (device const ushort4*)(W + (ulong)e * ARCH_DIM);
+    float acc = 0.0f;
+    for (uint c = lane; c < ARCH_DIM / 4; c += 32) {
+      float4 wv = as_type<float4>(uint4(wr[c]) << 16);
+      acc += dot(wv, xv[c]);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) logits[e] = acc;
+  }
+  if (!arch_last_group(counter, p.n_groups, tid, &flag)) return;
+  if (sg == 0) arch_topk6(logits, bias, p.route_scale, lane, ids, wts);
+  arch_reset_counter(counter, tid);
+}
+
 // Prefill routing lists, pass 1: counts[e] = #entries (t,k) with ids[t*6+k] == e. grid: 48 x 256 (simdgroup/expert).
 kernel void arch_route_count(device const int* ids [[buffer(0)]],
                              device uint* counts [[buffer(1)]],

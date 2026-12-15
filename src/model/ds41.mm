@@ -62,6 +62,9 @@ struct Model::Impl {
   arch::Scratch asc2;                // second scratch for the predictor router (same kernel family)
   bool weights_resident = false;
   bool cache_flushed = false;
+  MemStatus mem_base;
+  bool mem_pressure = false;
+  uint64_t dec_steps = 0;
   // Next-token decode command buffer pre-encoded during the previous token's encode_head GPU tail.
   struct PreEnc {
     std::unique_ptr<Enc> enc;
@@ -76,11 +79,28 @@ struct Model::Impl {
     float rank_acc[40][kPredTrackMax];
     int last_ids[40][kPredTrackMax];
     int last_cnt[40] = {};
+    float last_plog[40][384];
+    float bias_ema[40][384];
+    int bias_n[40] = {};
+    bool has_plog[40] = {};
     void reset() {
       for (int l = 0; l < 40; l++) {
         last_cnt[l] = 0;
+        bias_n[l] = 0;
+        has_plog[l] = false;
         for (int r = 0; r < kPredTrackMax; r++) rank_acc[l][r] = std::max(0.15f, 0.85f - 0.08f * r);
+        for (int e = 0; e < 384; e++) { last_plog[l][e] = 0.f; bias_ema[l][e] = 0.f; }
       }
+    }
+    void update_bias(int l, const float* true_logits, float alpha) {
+      if (!has_plog[l] || alpha <= 0.f) return;
+      float* ema = bias_ema[l];
+      const float* pl = last_plog[l];
+      bias_n[l]++;
+      const float a = std::max(alpha, 1.0f / (float)bias_n[l]);
+      const float keep = 1.0f - a;
+      for (int e = 0; e < 384; e++) ema[e] = keep * ema[e] + a * (true_logits[e] - pl[e]);
+      has_plog[l] = false;
     }
     void update(int l, const int* actual6) {
       const int cnt = last_cnt[l];
@@ -94,6 +114,8 @@ struct Model::Impl {
       last_cnt[l] = 0;
     }
   } pred_adapt;
+  struct L0Entry { int32_t tok = -1; int16_t ids[6] = {}; };
+  std::vector<L0Entry> l0_tab;
 };
 
 static W wt(const Weights& w, const std::string& name) {
@@ -153,6 +175,28 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   }
   P.out_norm = wt(*w_, "output_norm.weight");
   P.head = wt(*w_, "output.weight");
+  {  // Bit-exact BF16 router weights (halves 315 MB/tok DRAM reads when low 16 bits of every F32 weight are 0)
+    const size_t n_el = 384ull * 5120ull;
+    bool all_bf16 = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
+    for (int l = 0; l < cfg_.n_layers && all_bf16; l++) {
+      if (P.L[l].gate_inp.t != QType::F32 || P.L[l].gate_inp.rows != 384 || P.L[l].gate_inp.cols != 5120) {
+        all_bf16 = false; break;
+      }
+      const uint32_t* src = (const uint32_t*)P.L[l].gate_inp.b.cpu();
+      uint32_t lo = 0;
+      for (size_t i = 0; i < n_el; i++) lo |= (src[i] & 0xFFFFu);
+      if (lo != 0) all_bf16 = false;
+    }
+    if (all_bf16) {
+      Buffer all = d.alloc(n_el * 2 * (size_t)cfg_.n_layers, "gate_inp_bf16");
+      for (int l = 0; l < cfg_.n_layers; l++) {
+        const uint32_t* src = (const uint32_t*)P.L[l].gate_inp.b.cpu();
+        uint16_t* dst = (uint16_t*)all.cpu() + (size_t)l * n_el;
+        for (size_t i = 0; i < n_el; i++) dst[i] = (uint16_t)(src[i] >> 16);
+        P.L[l].gate_inp_bf16 = all.sub((size_t)l * n_el * 2, n_el * 2);
+      }
+    }
+  }
   {  // Q8_0 router copies for next-layer prediction: 2.1 MB instead of 7.9 MB per layer read each decode token
     const int R = 384, C = 5120, nb = C / 32;
     const size_t rb = (size_t)nb * 34;
@@ -194,14 +238,16 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   P.asc = arch::Scratch::create(std::max(P.maxn, 64), 16);
 
   const size_t n = P.maxn;
-  auto A = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl); };
-  P.h = A(n * 4 * 5120 * 4, "h"); P.x = A(n * 5120 * 4, "x"); P.sub = A(n * 5120 * 4, "sub");
-  P.mixA = A(n * 24 * 4, "mixA"); P.mixF = A(n * 24 * 4, "mixF");
+  auto A = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, true); };
+  auto AS = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, false); };
+  P.h = AS(n * 4 * 5120 * 4, "h"); P.x = AS(n * 5120 * 4, "x"); P.sub = AS(n * 5120 * 4, "sub");
+  P.mixA = AS(n * 24 * 4, "mixA"); P.mixF = A(n * 24 * 4, "mixF");
   P.mix_ident = A(24 * 4, "mix_ident"); arch::fill_identity_mix((float*)P.mix_ident.cpu());
   P.pred_adapt.reset();
-  P.qa = A(n * 1280 * 4, "qa"); P.qrn = A(n * 1280 * 4, "qrn");
-  P.kv = A(n * 512 * 4, "kv"); P.ckv = A(n * 512 * 4, "ckv"); P.cgate = A(n * 512 * 4, "cgate");
-  P.iq = A(n * 4096 * 4, "iq"); P.iw = A(n * 32 * 4, "iw");
+  P.l0_tab.assign(4096, {});
+  P.qa = AS(n * 1280 * 4, "qa"); P.qrn = AS(n * 1280 * 4, "qrn");
+  P.kv = AS(n * 512 * 4, "kv"); P.ckv = AS(n * 512 * 4, "ckv"); P.cgate = AS(n * 512 * 4, "cgate");
+  P.iq = AS(n * 4096 * 4, "iq"); P.iw = AS(n * 32 * 4, "iw");
   // MACSEEK_SCRATCH_ALIAS=1: unified 1 GiB prefill workspace (pf_ws = 2 x [n][32768] f32) shared across disjoint
   // phases: engram (edeq+ekv inside q), attention (q+aout), wo_a/wo_b (aout16+otmp+oa inside q), and MoE prefill
   // (moe_scr[0..1] across q+aout). Frees ~1.51 GiB for the expert arena; bit-identical.
@@ -212,7 +258,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   P.dec_ekv = A(2 * 25600 * 4, "dec_ekv");
   P.dec_oa = A(8192 * 4, "dec_oa");
   if (alias) {
-    P.pf_ws = A(2 * q_bytes, "pf_ws");
+    P.pf_ws = AS(2 * q_bytes, "pf_ws");
     P.q = P.pf_ws.sub(0, q_bytes);
     P.aout = P.pf_ws.sub(q_bytes, q_bytes);
     P.aout16 = P.q.sub(0, n * 32768 * 2);
@@ -222,28 +268,28 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       P.edeq = P.q.sub(0, n * 6144 * 4);
       P.ekv = P.q.sub(n * 6144 * 4, n * 25600 * 4);
     } else {
-      P.edeq = A(n * 6144 * 4, "edeq");
-      P.ekv = A(2 * n * 25600 * 4, "ekv");
+      P.edeq = AS(n * 6144 * 4, "edeq");
+      P.ekv = AS(2 * n * 25600 * 4, "ekv");
     }
   } else {
-    P.q = A(q_bytes, "q");
-    P.aout = A(q_bytes, "aout");
-    P.aout16 = A(n * 32768 * 2, "aout16"); P.otmp = A(n * 8192 * 4, "otmp");
-    P.oa = A(n * 8192 * 4, "oa");
-    P.edeq = A(n * 6144 * 4, "edeq"); P.ekv = A(2 * n * 25600 * 4, "ekv");
+    P.q = AS(q_bytes, "q");
+    P.aout = AS(q_bytes, "aout");
+    P.aout16 = AS(n * 32768 * 2, "aout16"); P.otmp = AS(n * 8192 * 4, "otmp");
+    P.oa = AS(n * 8192 * 4, "oa");
+    P.edeq = AS(n * 6144 * 4, "edeq"); P.ekv = AS(2 * n * 25600 * 4, "ekv");
   }
   const size_t emb_rb = (size_t)te_->row_bytes();
   const size_t eng_rb = (size_t)ef_->row_bytes();
-  P.rlog = A(n * 384 * 4, "rlog"); P.rids = A(n * 6 * 4, "rids"); P.rw = A(n * 6 * 4, "rw");
-  P.embrows = A(n * emb_rb + 16384, "embrows"); P.erow = A(2 * n * 24 * eng_rb + 16384, "erow");
-  P.erow_b[0] = P.erow; P.erow_b[1] = A(2 * n * 24 * eng_rb + 16384, "erow2");
-  P.dbg = A(80 * 5120 * 4 + 16384, "dbg"); P.dbg2 = A(3 * 8 * 32768 * 4 + 16384, "dbg2");
+  P.rlog = AS(n * 384 * 4, "rlog"); P.rids = A(n * 6 * 4, "rids"); P.rw = A(n * 6 * 4, "rw");
+  P.embrows = AS(n * emb_rb + 16384, "embrows"); P.erow = AS(2 * n * 24 * eng_rb + 16384, "erow");
+  P.erow_b[0] = P.erow; P.erow_b[1] = AS(2 * n * 24 * eng_rb + 16384, "erow2");
+  P.dbg = AS(80 * 5120 * 4 + 16384, "dbg"); P.dbg2 = AS(3 * 8 * 32768 * 4 + 16384, "dbg2");
   // Allocate 1 logits row (517 KiB) at startup; grow on demand only if logits_all (macseek logits) is requested.
   // Saves 504 MiB for the expert arena in serve / gen / bench / snapshot.
   P.logits = A((size_t)cfg_.vocab * 4, "logits");
   P.amax_i = A(64, "amax_i"); P.amax_v = A(64, "amax_v");
   P.topk_v = A(64 * 4, "topk_v"); P.topk_i = A(64 * 4, "topk_i"); P.topk_lse = A(64, "topk_lse");
-  P.pids = A(64, "pids"); P.pw = A(64, "pw"); P.plog = A(4 * 384 * 4, "plog"); P.plog_n = A(n * 384 * 4, "plog_n"); P.tbl = A(40 * 4096, "tbl");
+  P.pids = A(64, "pids"); P.pw = A(64, "pw"); P.plog = A(4 * 384 * 4, "plog"); P.plog_n = AS(n * 384 * 4, "plog_n"); P.tbl = A(40 * 4096, "tbl");
   P.asc2 = arch::Scratch::create(64, 1);
   P.moe_dec_scratch = A(q::moe_decode_scratch_bytes(), "moe_dec");
   const int total = (int)n * 6;
@@ -252,18 +298,18 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
       P.moe_scr[i] = P.pf_ws.sub((size_t)i * q_bytes, q_bytes);
       P.moe_scr_owned[i] = false;
     } else {
-      P.moe_scr[i] = A(q::moe_prefill_scratch_bytes(std::min(total, 8192), (int)n, o.moe_group), "moe_pf");
+      P.moe_scr[i] = AS(q::moe_prefill_scratch_bytes(std::min(total, 8192), (int)n, o.moe_group), "moe_pf");
       P.moe_scr_owned[i] = true;
     }
-    P.route_dev[i] = A((size_t)total * 4 * 3 + 4096, "route");
+    P.route_dev[i] = AS((size_t)total * 4 * 3 + 4096, "route");
   }
 
-  // expert cache last: it takes what is left
+  // expert cache last: it takes what is left (unified GPU budget up to 60 GiB on 64 GiB M5 Pro)
   ExpertLayout layout = ExpertLayout::from_gguf(*g_);
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
-  const uint64_t planned = 1ull << 30;  // prefill transients + slack (logits_all is lazy, scratch aliasing is on)
-  const uint64_t headroom = (uint64_t)(env_f("MACSEEK_HEADROOM_GB", 8.0) * 1073741824.0);
-  const uint64_t cap = (uint64_t)(env_f("MACSEEK_ARENA_CAP_GB", 38.0) * 1073741824.0);
+  const uint64_t planned = (uint64_t)(env_f("MACSEEK_PLANNED_GB", 2.0) * 1073741824.0);  // lazy prefill scratch + transients
+  const uint64_t headroom = (uint64_t)(env_f("MACSEEK_HEADROOM_GB", 3.5) * 1073741824.0);
+  const uint64_t cap = (uint64_t)(env_f("MACSEEK_ARENA_CAP_GB", 48.0) * 1073741824.0);
   // memory freed by a process that just exited takes a few seconds to show up: settle only if we are below cap
   MemStatus ms0 = mem_status();
   if (o.arena_gb <= 0 && ms0.available < planned + headroom + cap) {
@@ -276,12 +322,18 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     }
   }
   uint64_t arena = o.arena_gb > 0 ? (uint64_t)(o.arena_gb * 1073741824.0) : recommend_arena_bytes(planned, headroom, cap);
+  // Respect GPU recommended working set (60 GiB budget when iogpu.wired_limit_mb=62259)
+  const uint64_t gpu_budget = (uint64_t)(env_f("MACSEEK_GPU_BUDGET_GB", 60.0) * 1073741824.0);
+  if (o.arena_gb <= 0 && ms0.self_footprint + planned < gpu_budget) {
+    arena = std::min(arena, gpu_budget - ms0.self_footprint - planned);
+  }
   co.arena_bytes = arena;
   cache_ = std::make_unique<ExpertCache>(layout, co);
+  P.mem_base = mem_status();
   if (o.verbose) {
     fprintf(stderr, "macseek: %s\n", ms0.str().c_str());
     fprintf(stderr, "macseek: %s\n", cache_->describe().c_str());
-    fprintf(stderr, "macseek: arena %.1f GiB; after alloc: %s\n", arena / 1073741824.0, mem_status().str().c_str());
+    fprintf(stderr, "macseek: arena %.1f GiB; after alloc: %s\n", arena / 1073741824.0, P.mem_base.str().c_str());
     fprintf(stderr, "macseek: model ready in %.1f s\n", t.ms() / 1000);
   }
 }
@@ -308,8 +360,9 @@ int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* log
     static const bool pf_pin_flat = getenv("MACSEEK_PF_PIN_FREE") != nullptr;
     static const int pf_pin_free = (int)env_int("MACSEEK_PF_PIN_FREE", 1200);
     static const int pf_pin_free_pl = (int)env_int("MACSEEK_PF_PIN_FREE_PER_LAYER", 30);
+    static const int pf_pin_min = (int)env_int("MACSEEK_PF_PIN_MIN_CLASS", 320);
     if (pf_pin && m >= 1024) {
-      pinned_ += pf_pin_flat ? cache_->pin_resident(pf_pin_free) : cache_->pin_resident_per_layer(pf_pin_free_pl, 32);
+      pinned_ += pf_pin_flat ? cache_->pin_resident(pf_pin_free) : cache_->pin_resident_per_layer(pf_pin_free_pl, pf_pin_min);
     }
     if (progress_) progress_(i + m, n);
   }
@@ -329,8 +382,9 @@ int32_t Model::prefill_topk(const int32_t* toks, int n, int k, float temperature
     static const bool pf_pin_flat = getenv("MACSEEK_PF_PIN_FREE") != nullptr;
     static const int pf_pin_free = (int)env_int("MACSEEK_PF_PIN_FREE", 1200);
     static const int pf_pin_free_pl = (int)env_int("MACSEEK_PF_PIN_FREE_PER_LAYER", 30);
+    static const int pf_pin_min = (int)env_int("MACSEEK_PF_PIN_MIN_CLASS", 320);
     if (pf_pin && m >= 1024) {
-      pinned_ += pf_pin_flat ? cache_->pin_resident(pf_pin_free) : cache_->pin_resident_per_layer(pf_pin_free_pl, 32);
+      pinned_ += pf_pin_flat ? cache_->pin_resident(pf_pin_free) : cache_->pin_resident_per_layer(pf_pin_free_pl, pf_pin_min);
     }
     if (progress_) progress_(i + m, n);
   }
@@ -505,22 +559,30 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   static const bool pf_pred = env_int("MACSEEK_PF_PRED", 0) != 0;
   static const int pf_pred_k = (int)env_int("MACSEEK_PF_PRED_K", 8);
   static const bool pred_on = env_int("MACSEEK_PRED", 1) != 0;   // decode next-layer expert prefetch (win: +9%)
-  static const int pred_k = (int)env_int("MACSEEK_PRED_K", 6);      // experts prefetched per predicted layer
+  static const int pred_k = (int)env_int("MACSEEK_PRED_K", 8);      // experts prefetched per predicted layer
   static const int pred_depth = std::min(4, (int)env_int("MACSEEK_PRED_DEPTH", 1));
   static const float pred_adapt_thresh = (float)env_f("MACSEEK_PRED_ADAPT_THRESH", 0.0);
   static const int pred_k_min = (int)env_int("MACSEEK_PRED_K_MIN", 0);
   static const int pred_k_max = std::min(Impl::kPredTrackMax, (int)env_int("MACSEEK_PRED_K_MAX", 8));
   static const float pred_margin = (float)env_f("MACSEEK_PRED_MARGIN", -1.0);
   static const int pred_max_miss = (int)env_int("MACSEEK_PRED_MAX_MISS", 0);
+  static const float lfu_cost_alpha = (float)env_f("MACSEEK_LFU_COST_ALPHA", 0.0);
+  static const float pred_bias_alpha = (float)env_f("MACSEEK_PRED_BIAS_ALPHA", 0.15);
+  static const bool l0_pred_on = env_int("MACSEEK_L0_PRED", 1) != 0;
   static const bool pred_dbg = env_int("MACSEEK_PRED_DBG", 0) != 0;
-  const bool pred_track = pred_adapt_thresh > 0.f || pred_dbg;
+  const bool pred_track = pred_adapt_thresh > 0.f || lfu_cost_alpha > 0.f || pred_dbg;
   auto prefetch_predicted = [&](int l) {
     for (int d = 1; d <= pred_depth && l + d < cfg_.n_layers; d++) {
       const float* lg = (const float*)P.plog.cpu() + (d - 1) * 384;
       const float* bias = (const float*)P.L[l + d].bias.b.cpu();
+      const float* bema = (d == 1 && pred_bias_alpha > 0.f) ? P.pred_adapt.bias_ema[l + 1] : nullptr;
+      if (bema) {
+        memcpy(P.pred_adapt.last_plog[l + 1], lg, 384 * sizeof(float));
+        P.pred_adapt.has_plog[l + 1] = true;
+      }
       std::pair<float, int> sc[384];
       for (int x = 0; x < 384; x++) {
-        float v = lg[x];
+        float v = bema ? (lg[x] + bema[x]) : lg[x];
         float sp = v > 20.f ? v : std::log1p(std::exp(v));
         sc[x] = {std::sqrt(sp) + bias[x], x};
       }
@@ -638,7 +700,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     }
     // ---- router ----
     if (dec) {
-      arch::encode_router_fused(E, P.x, L.gate_inp.b, L.bias.b, P.rids, P.rw, P.asc);
+      const bool bf16 = (bool)L.gate_inp_bf16;
+      arch::encode_router_fused(E, P.x, bf16 ? L.gate_inp_bf16 : L.gate_inp.b, L.bias.b, P.rids, P.rw, P.asc, bf16);
       // next-layer expert prediction: layer l+1's router applied to this layer's (normed) FFN input
       // (logits only; the CPU picks the top pred_k by score+bias after the router handoff)
       if (pred_on)
@@ -740,7 +803,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
           [ce_of(E) waitForFence:f_eng];
           encode_dec_engram_prepare_both(E, dc, erow_dec);
         }
-        encode_dec_attn_side(E, dc, l, pos_val);
+        encode_dec_attn_side(E, dc, l, pos_val, true, dsync == 2);
         const auto& lay = cache_->layout().layers[l];
         const Buffer tl = P.tbl.sub((size_t)l * tbl_stride, 6 * 3 * 8);
         DecSync ds; ds.rdy = (__bridge void*)rdy; ds.go = (__bridge void*)go; ds.value_base = b0_val; ds.mode = dsync;
@@ -807,6 +870,15 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     std::vector<int32_t> dbg_ids;
     prof_.encode_ms += tenc.ms();
     e->commit();
+    // Layer-0 token-ID prefetcher: overlap layer 0 expert reads with embed + layer 0 attention (~0.75 ms).
+    if (l0_pred_on && !tforce && !P.mem_pressure) {
+      const auto& ent = P.l0_tab[(uint32_t)toks[0] & 4095u];
+      if (ent.tok == toks[0]) {
+        int l0_ids[6];
+        for (int k = 0; k < 6; k++) l0_ids[k] = ent.ids[k];
+        cache_->prefetch(0, l0_ids, 6);
+      }
+    }
     if (dec_engram_overlap) {
       // Wait for async engram rows while GPU executes embed + layer 0 (~0.7-1 ms vs ~0.32 ms engram fetch).
       Timer tw_e;
@@ -825,16 +897,31 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       const int* rsrc = tforce ? tforced : (const int*)P.rids.cpu();
       for (int k = 0; k < 6; k++) rids_cur[k] = rsrc[k];
       ExpertLease lease = cache_->ensure(l, rids_cur, 6);
+      static const bool pf_cancel = env_int("MACSEEK_PF_CANCEL", 1) != 0;
       if (dbg_path) for (int k = 0; k < 6; k++) dbg_ids.push_back(rids_cur[k]);
-      const bool pf = pred_on && !tforce;
+      const bool pf = pred_on && !tforce && !P.mem_pressure;
       uint64_t* t = (uint64_t*)((char*)P.tbl.cpu() + (size_t)l * tbl_stride);
       for (int k = 0; k < 6; k++) for (int j = 0; j < 3; j++) t[k * 3 + j] = lease.views[k].gpu[j];
       if (dsync != 0 && !lease.ticket) {
-        // all hits: release the GPU first, then predict + prefetch the next layer
+        // all hits: release the GPU first, then cancel stale prefetches + predict/prefetch next layer
         go.signaledValue = b0 + 1 + l;
+        if (pf_cancel) cache_->cancel_unused_prefetches(l);
+        if (l == 0 && l0_pred_on && !tforce) {
+          auto& ent = P.l0_tab[(uint32_t)toks[0] & 4095u];
+          ent.tok = toks[0];
+          for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)rids_cur[k];
+        }
+        if (pred_bias_alpha > 0.f) P.pred_adapt.update_bias(l, (const float*)P.asc.router_logits.cpu(), pred_bias_alpha);
         if (pred_track) P.pred_adapt.update(l, rids_cur);
         if (pf) prefetch_predicted(l);
       } else {
+        if (pf_cancel) cache_->cancel_unused_prefetches(l);
+        if (l == 0 && l0_pred_on && !tforce) {
+          auto& ent = P.l0_tab[(uint32_t)toks[0] & 4095u];
+          ent.tok = toks[0];
+          for (int k = 0; k < 6; k++) ent.ids[k] = (int16_t)rids_cur[k];
+        }
+        if (pred_bias_alpha > 0.f) P.pred_adapt.update_bias(l, (const float*)P.asc.router_logits.cpu(), pred_bias_alpha);
         if (pred_track) P.pred_adapt.update(l, rids_cur);
         if (pf) prefetch_predicted(l);   // misses: issue the prefetch before blocking on the demand reads
         if (lease.ticket) lease.wait();
@@ -1145,6 +1232,21 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   pos_ += n;
   const LayerStats st1 = cache_->total_stats();
   if (dec) {
+    if ((++P.dec_steps & 63) == 0) {
+      MemStatus cur = mem_status();
+      // Detect real swap or VM compressor growth (not unfaulted Metal scratch in phys_footprint).
+      P.mem_pressure = swap_grew(P.mem_base, cur, 128ull << 20) ||
+                       (cur.compressed > P.mem_base.compressed + (1024ull << 20));
+    }
+    if (lfu_cost_alpha > 0.f && (P.dec_steps & 7) == 0) {
+      cache_->set_layer_weight(0, 1.0 + lfu_cost_alpha);
+      for (int l = 1; l < cfg_.n_layers; l++) {
+        double mean_acc = 0.0;
+        for (int r = 0; r < 6; r++) mean_acc += P.pred_adapt.rank_acc[l][r];
+        mean_acc /= 6.0;
+        cache_->set_layer_weight(l, 1.0 + lfu_cost_alpha * (1.0 - mean_acc));
+      }
+    }
     prof_.tokens++; prof_.total_ms += tt.ms(); prof_.gpu_wait_ms += wait_ms; prof_.expert_ms += exp_ms; prof_.engram_ms += engram_ms;
     prof_.gpu_ms += gpu_ms; prof_.io_stall_ms += st1.stall_ms - st0.stall_ms; prof_.io_bytes += st1.bytes_read - st0.bytes_read;
   } else {

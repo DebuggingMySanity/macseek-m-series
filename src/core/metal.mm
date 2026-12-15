@@ -147,11 +147,11 @@ void Device::remove_resident(const std::vector<Buffer>& bufs) {
   }
 }
 
-Buffer Device::alloc(size_t bytes, const char* label) {
+Buffer Device::alloc(size_t bytes, const char* label, bool prefault) {
   id<MTLBuffer> b = [p->dev newBufferWithLength:(bytes ? bytes : 16) options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
   if (!b) { fprintf(stderr, "macseek: alloc of %zu bytes failed\n", bytes); abort(); }
   if (label) b.label = [NSString stringWithUTF8String:label];
-  memset(b.contents, 0, bytes);
+  if (prefault && bytes) memset(b.contents, 0, bytes);
   std::lock_guard<std::mutex> g(p->mu);
   p->owned.push_back(b);
   return Buffer{(__bridge void*)b, 0, bytes};

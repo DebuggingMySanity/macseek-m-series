@@ -42,7 +42,6 @@ int gpu_lpb(QType t) {
   switch (t) {
     case QType::F32: case QType::F16: case QType::BF16: return 32;
     case QType::Q8_0: return 4;
-    case QType::IQ1_S: case QType::IQ2_XXS: return 8;
     default: return 16;
   }
 }
@@ -268,7 +267,7 @@ void encode_matmul(Enc& e, QType t, const Buffer& W, int rows, int cols, const B
 // ---------------------------------------------------------------- MoE decode
 namespace {
 struct QMoeArgs {  // must match quant_moe.metal
-  uint32_t n_routed, has_shared, dim, inter, rb_gu_r, rb_d_r, rb_gu_s, rb_d_s, ksplit, tiles;
+  uint32_t n_routed, has_shared, dim, inter, rb_gu_r, rb_d_r, rb_gu_s, rb_d_s, ksplit, tiles, overwrite, pad;
 };
 const char* moe_routed_name(QType r) {
   switch (r) {
@@ -303,12 +302,13 @@ void encode_moe_decode(Enc& e, const MoeDecodeArgs& a) {
   static const long env_gu_nr = env_int("MACSEEK_MOE_GU_NR", 2), env_gu_ks = env_int("MACSEEK_MOE_GU_KS", 1),
                     env_gu_rsg = env_int("MACSEEK_MOE_GU_RSG", 4), env_d_nr = env_int("MACSEEK_MOE_D_NR", 4),
                     env_d_ks = env_int("MACSEEK_MOE_D_KS", 1), env_d_rsg = env_int("MACSEEK_MOE_D_RSG", 2);
-  static const long env_sgu_nr = env_int("MACSEEK_MOE_SGU_NR", 1), env_sgu_ks = env_int("MACSEEK_MOE_SGU_KS", 4),
-                    env_sgu_rsg = env_int("MACSEEK_MOE_SGU_RSG", 2), env_sd_nr = env_int("MACSEEK_MOE_SD_NR", 2),
-                    env_sd_ks = env_int("MACSEEK_MOE_SD_KS", 4), env_sd_rsg = env_int("MACSEEK_MOE_SD_RSG", 2);
+  static const long env_sgu_nr = env_int("MACSEEK_MOE_SGU_NR", 1), env_sgu_ks = env_int("MACSEEK_MOE_SGU_KS", 1),
+                    env_sgu_rsg = env_int("MACSEEK_MOE_SGU_RSG", 8), env_sd_nr = env_int("MACSEEK_MOE_SD_NR", 2),
+                    env_sd_ks = env_int("MACSEEK_MOE_SD_KS", 1), env_sd_rsg = env_int("MACSEEK_MOE_SD_RSG", 4);
   QMoeArgs args{(uint32_t)a.n_routed, a.has_shared ? 1u : 0u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
-                (uint32_t)row_bytes(a.t_shared, kExpertDim), (uint32_t)row_bytes(a.t_shared, kExpertInter), 1, 0};
+                (uint32_t)row_bytes(a.t_shared, kExpertDim), (uint32_t)row_bytes(a.t_shared, kExpertInter), 1, 0,
+                a.overwrite_shared ? 1u : 0u, 0};
   const ExpertSlot& any = a.n_routed > 0 ? a.slot[0] : a.shared;
   auto slot_or = [&](int i, const Buffer ExpertSlot::*m) -> const Buffer& {
     return i < a.n_routed ? a.slot[i].*m : any.*m;
@@ -373,9 +373,9 @@ void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& 
   static const long env_gu_nr = env_int("MACSEEK_MOE_GU_NR", 2), env_gu_ks = env_int("MACSEEK_MOE_GU_KS", 1),
                     env_gu_rsg = env_int("MACSEEK_MOE_GU_RSG", 4), env_d_nr = env_int("MACSEEK_MOE_D_NR", 4),
                     env_d_ks = env_int("MACSEEK_MOE_D_KS", 1), env_d_rsg = env_int("MACSEEK_MOE_D_RSG", 2);
-  static const long env_sgu_nr = env_int("MACSEEK_MOE_SGU_NR", 1), env_sgu_ks = env_int("MACSEEK_MOE_SGU_KS", 4),
-                    env_sgu_rsg = env_int("MACSEEK_MOE_SGU_RSG", 2), env_sd_nr = env_int("MACSEEK_MOE_SD_NR", 2),
-                    env_sd_ks = env_int("MACSEEK_MOE_SD_KS", 4), env_sd_rsg = env_int("MACSEEK_MOE_SD_RSG", 2);
+  static const long env_sgu_nr = env_int("MACSEEK_MOE_SGU_NR", 1), env_sgu_ks = env_int("MACSEEK_MOE_SGU_KS", 1),
+                    env_sgu_rsg = env_int("MACSEEK_MOE_SGU_RSG", 8), env_sd_nr = env_int("MACSEEK_MOE_SD_NR", 2),
+                    env_sd_ks = env_int("MACSEEK_MOE_SD_KS", 1), env_sd_rsg = env_int("MACSEEK_MOE_SD_RSG", 4);
   const bool gu_r = a.n_routed > 0 && (part == MoePart::All || part == MoePart::AfterSharedGu || part == MoePart::Routed);
   const bool gu_s = a.has_shared && (part == MoePart::All || part == MoePart::SharedGu || part == MoePart::Shared);
   const bool d_r = gu_r;
@@ -388,7 +388,8 @@ void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& 
   const Buffer h_s = a.scratch.sub((size_t)a.n_routed * kExpertInter * 4, (size_t)kExpertInter * 4);
   QMoeArgs args{(uint32_t)a.n_routed, d_s ? 1u : 0u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
-                (uint32_t)row_bytes(a.t_shared, kExpertDim), (uint32_t)row_bytes(a.t_shared, kExpertInter), 1, 0};
+                (uint32_t)row_bytes(a.t_shared, kExpertDim), (uint32_t)row_bytes(a.t_shared, kExpertInter), 1, 0,
+                a.overwrite_shared ? 1u : 0u, 0};
   auto moe_pso = [](void* (&cache)[40][5], QType t, int nr, const char* prefix, const char* tn) -> void* {
     const int ti = (int)t, ni = nr <= 4 ? nr : 0;
     if (ti >= 0 && ti < 40 && ni > 0 && cache[ti][ni]) return cache[ti][ni];

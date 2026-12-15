@@ -82,12 +82,18 @@ struct QB_Q6K {
   static inline void quants(device const uchar* b, ushort sub, thread float4* q, thread float* s) {
     const int h = sub >> 3, l0 = 4 * (sub & 7);
     const uint lo = q_ld32(b + 64 * h + l0), hi = q_ld32(b + 64 * h + 32 + l0), qh = q_ld32(b + 128 + 32 * h + l0);
-    device const char* sc = (device const char*)(b + 192 + 8 * h + (l0 >> 4));
+    // Load all 8 scale bytes for this half in two aligned 32-bit loads instead of 4 scalar byte loads.
+    const uint sc01 = q_ld32(b + 192 + 8 * h);
+    const uint sc23 = q_ld32(b + 196 + 8 * h);
+    const uint sh = (l0 >> 4) * 8u;
     q[0] = q_u8x4((lo & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4)) - 32.f;
     q[1] = q_u8x4((hi & 0x0F0F0F0Fu) | ((qh & 0x0C0C0C0Cu) << 2)) - 32.f;
     q[2] = q_u8x4(((lo >> 4) & 0x0F0F0F0Fu) | (qh & 0x30303030u)) - 32.f;
     q[3] = q_u8x4(((hi >> 4) & 0x0F0F0F0Fu) | ((qh & 0xC0C0C0C0u) >> 2)) - 32.f;
-    s[0] = sc[0]; s[1] = sc[2]; s[2] = sc[4]; s[3] = sc[6];
+    s[0] = float(char((sc01 >> sh) & 0xFFu));
+    s[1] = float(char((sc01 >> (sh + 16u)) & 0xFFu));
+    s[2] = float(char((sc23 >> sh) & 0xFFu));
+    s[3] = float(char((sc23 >> (sh + 16u)) & 0xFFu));
   }
   static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
     float4 q[4]; float s[4]; quants(b, sub, q, s);
@@ -375,5 +381,5 @@ struct QB_IQ2XS {
 };
 
 // production choice (bench_qmatvec: 16 lanes beat 8 on the expert shapes; half tables beat int8 + convert by ~30%)
-typedef QB_IQ1S_T<8> QB_IQ1S;
-typedef QB_IQ2XXS_T<8> QB_IQ2XXS;
+typedef QB_IQ1S_T<16> QB_IQ1S;
+typedef QB_IQ2XXS_T<16> QB_IQ2XXS;

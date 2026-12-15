@@ -35,6 +35,7 @@ struct IoRequest {
   std::atomic<size_t> remaining{0};
   std::atomic<uint64_t> bytes{0};
   std::atomic<int> errors{0};
+  std::atomic<bool> cancelled{false};
   size_t next = 0;          // next chunk to hand out (pool mutex)
   bool queued = false;      // still in a pool queue (pool mutex)
 };
@@ -48,6 +49,7 @@ class IoPool {
   void submit(IoRequestPtr r);       // r->priority selects the queue
   void submit(std::vector<IoRequestPtr>& rs);   // batch: one lock + one wake-up for all (cleared on return)
   void promote(IoRequest* r);        // move a queued low-priority request to the demand queue (no-op otherwise)
+  void cancel(IoRequest* r);         // cancel unstarted chunks of a low-priority prefetch request
   int threads() const { return (int)workers_.size(); }
   uint64_t reads() const { return reads_.load(); }
   uint64_t bytes() const { return bytes_.load(); }

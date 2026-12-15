@@ -59,22 +59,34 @@ class LfuPolicy : public EvictionPolicy {
   LfuPolicy(double decay, uint64_t period, int sample) : decay_(decay), period_(period ? period : 1), sample_(sample) {}
   void init(const std::vector<int>& cls, int n_classes, int n_keys) override {
     count_.assign(n_keys, 0.0); slot_key_.assign(cls.size(), ~0u); last_.assign(cls.size(), 0);
+    cold_.assign(cls.size(), 0);
+    layer_w_.assign(64, 1.0);
+    n_exp_ = n_keys > 0 && n_keys % 40 == 0 ? n_keys / 40 : 384;
     members_.assign(n_classes, {});
     for (size_t s = 0; s < cls.size(); s++) members_[cls[s]].push_back((int)s);
   }
-  void on_insert(int s, uint32_t k) override { slot_key_[s] = k; last_[s] = ++tick_; }
+  void set_layer_weight(int layer, double w) override {
+    if (layer >= 0) {
+      if ((size_t)layer >= layer_w_.size()) layer_w_.resize((size_t)layer + 1, 1.0);
+      layer_w_[layer] = w;
+    }
+  }
+  void on_insert(int s, uint32_t k) override { slot_key_[s] = k; last_[s] = ++tick_; cold_[s] = 0; }
+  void on_insert_cold(int s, uint32_t k) override { slot_key_[s] = k; last_[s] = ++tick_; cold_[s] = 1; }
   void on_access(int s, uint32_t k) override {
-    slot_key_[s] = k; last_[s] = ++tick_;
-    count_[k] += 1.0;
+    slot_key_[s] = k; last_[s] = ++tick_; cold_[s] = 0;
+    const uint32_t l = k / n_exp_;
+    count_[k] += (l < layer_w_.size() ? layer_w_[l] : 1.0);
     if (++accesses_ % period_ == 0) for (double& c : count_) c *= decay_;   // aging: old popularity fades
   }
-  void on_evict(int s, uint32_t) override { slot_key_[s] = ~0u; }
+  void on_evict(int s, uint32_t) override { slot_key_[s] = ~0u; cold_[s] = 0; }
   int victim(int c, bool (*ok)(const void*, int), const void* ctx) override {
     const auto& mem = members_[c];
     int best = -1; double bc = 0; uint64_t bl = 0;
     auto consider = [&](int s) {
       if (slot_key_[s] == ~0u || !ok(ctx, s)) return false;
-      double v = count_[slot_key_[s]];
+      // Unused speculative prefetches (cold_) are always preferred victims over accessed experts.
+      double v = cold_[s] ? -1.0 : count_[slot_key_[s]];
       if (best < 0 || v < bc || (v == bc && last_[s] < bl)) { best = s; bc = v; bl = last_[s]; }
       return true;
     };
@@ -95,6 +107,9 @@ class LfuPolicy : public EvictionPolicy {
   std::vector<double> count_;
   std::vector<uint32_t> slot_key_;
   std::vector<uint64_t> last_;
+  std::vector<uint8_t> cold_;
+  std::vector<double> layer_w_;
+  uint32_t n_exp_ = 384;
   std::vector<std::vector<int>> members_;
 };
 

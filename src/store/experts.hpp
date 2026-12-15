@@ -55,6 +55,8 @@ class EvictionPolicy {
   // prefetched (speculative) insert: policies may place it where it is evicted first until a demand access uses it
   virtual void on_insert_cold(int slot, uint32_t key) { on_insert(slot, key); }
   virtual void on_evict(int slot, uint32_t key) = 0;
+  // optional per-layer access weight (e.g. stall-weighted LFU prioritizes layers with unhidden misses)
+  virtual void set_layer_weight(int /*layer*/, double /*w*/) {}
   // pick a victim of class cls with evictable(slot) == true; -1 if none
   virtual int victim(int cls, bool (*evictable)(const void* ctx, int slot), const void* ctx) = 0;
 };
@@ -175,6 +177,10 @@ class ExpertCache {
   // Prefetch: low-priority loads for absent experts (skipped if no evictable slot). Returns number issued.
   // If max_issue > 0, stops after issuing at most max_issue new SSD reads (already-resident experts don't count).
   int prefetch(int layer, const int* ids, int n, int max_issue = 0);
+  // Cancel still-loading speculative prefetches for `layer` that were NOT used by demand ensure(). Returns count.
+  int cancel_unused_prefetches(int layer);
+  // Adjust eviction policy's per-layer access weight (stall-weighted LFU).
+  void set_layer_weight(int layer, double w);
   // Pin/unpin: pinned slots are never evicted (pin loads absent experts at low priority). Returns slots pinned.
   int pin(int layer, const int* ids, int n);
   void unpin(int layer, const int* ids, int n);
@@ -220,10 +226,11 @@ class ExpertCache {
   enum State : uint8_t { Empty, Loading, Ready };
   struct Slot {
     int cls = 0; uint32_t key = ~0u; State state = Empty;
-    int ref = 0; bool pinned = false, prefetched = false, used = false, res_pin = false;
+    int ref = 0; bool pinned = false, prefetched = false, used = false, res_pin = false, cancelled = false;
     char* host = nullptr; Buffer buf; uint64_t gpu = 0;   // slot base
     std::vector<uint64_t> waiters;                       // lease tickets waiting for this slot
     IoRequest* req = nullptr;                            // in-flight request (for promotion)
+    std::shared_ptr<IoRequest> req_sp;                   // retains request for safe cancellation
     uint32_t data_off[3] = {};                           // matrix data offset within the slot
   };
   int take_slot_locked(int cls, bool block, std::unique_lock<std::mutex>& lk);
@@ -242,8 +249,10 @@ class ExpertCache {
   std::vector<ClassInfo> classes_;
   std::vector<int> layer_class_;
   std::vector<Slot> slots_;
+  std::unique_ptr<std::atomic<uint8_t>[]> slot_ready_;  // lock-free shadow of slots_[s].state == Ready
   std::vector<int> map_;                  // key -> slot (-1)
   std::vector<std::vector<int>> free_;    // per class free (Empty) slots
+  std::vector<std::vector<int>> inflight_pf_;  // per layer slots currently loading as prefetches
   std::vector<LayerStats> stats_;
   std::vector<double> access_;            // demand access counts per key (routing stats output)
   mutable std::mutex mu_;

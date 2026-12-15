@@ -14,6 +14,8 @@ struct QMoeArgs {
   uint rb_gu_r, rb_d_r, rb_gu_s, rb_d_s;  // row bytes: routed gate/up, routed down, shared gate/up, shared down
   uint ksplit;       // simdgroups splitting K per threadgroup
   uint tiles;        // threadgroups per expert (q_moe_gu)
+  uint overwrite;    // 1: y[row] = acc[r] instead of y[row] += acc[r] (eliminates fill0(sub) before shared down)
+  uint pad;
 };
 
 template <typename T>
@@ -77,7 +79,7 @@ static inline void q_gu_epilogue(thread float* ag, thread float* au, float w, ui
 
 template <int NR>
 static inline void q_down_epilogue(thread float* acc, uint row0, uint dim, device float* y, threadgroup float* red,
-                                   ushort rs, ushort kk, ushort ks, ushort lane) {
+                                   ushort rs, ushort kk, ushort ks, ushort lane, bool overwrite = false) {
   for (int r = 0; r < NR; r++) acc[r] = simd_sum(acc[r]);
   if (ks > 1) {
     if (lane == 0) for (int r = 0; r < NR; r++) red[(rs * NR + r) * ks + kk] = acc[r];
@@ -92,7 +94,10 @@ static inline void q_down_epilogue(thread float* acc, uint row0, uint dim, devic
   if (lane == 0)
     for (int r = 0; r < NR; r++) {
       const uint row = row0 + r;
-      if (row < dim) y[row] += acc[r];
+      if (row < dim) {
+        if (overwrite) y[row] = acc[r];
+        else y[row] += acc[r];
+      }
     }
 }
 
@@ -146,7 +151,7 @@ kernel void q_moe_down_r(device const float* h [[buffer(0)]], device float* y [[
     ib += step;
     if (ib >= nb) { ib -= nb; e++; }
   }
-  q_down_epilogue<NR>(acc, row0, a.dim, y, red, rs, kk, ks, lane);
+  q_down_epilogue<NR>(acc, row0, a.dim, y, red, rs, kk, ks, lane, false);
 }
 
 // ---------------- pointer-table routed kernels ----------------
@@ -183,16 +188,19 @@ kernel void q_moe_down_t_r(device const float* h [[buffer(0)]], device float* y 
   const uint step = ks * BPI;
   uint u = kk * BPI + slot;
   uint e = u / nb, ib = u - e * nb;
+  ulong roff[NR];
+  for (int r = 0; r < NR; r++) roff[r] = (ulong)min(row0 + r, a.dim - 1) * a.rb_d_r;
+  device const uchar* D = u < nu ? tbl[e].d : nullptr;
   for (; u < nu; u += step) {
-    device const uchar* D = tbl[e].d;
     float4 xr[QR::X4];
     QR::load_x(h + e * a.inter + ib * QR::QK, sub, xr);
+    const ulong boff = ib * QR::BB;
     for (int r = 0; r < NR; r++)
-      acc[r] += QR::dot(D + (ulong)min(row0 + r, a.dim - 1) * a.rb_d_r + ib * QR::BB, sub, xr);
+      acc[r] += QR::dot(D + roff[r] + boff, sub, xr);
     ib += step;
-    if (ib >= nb) { ib -= nb; e++; }
+    if (ib >= nb) { ib -= nb; e++; if (e < a.n_routed) D = tbl[e].d; }
   }
-  q_down_epilogue<NR>(acc, row0, a.dim, y, red, rs, kk, ks, lane);
+  q_down_epilogue<NR>(acc, row0, a.dim, y, red, rs, kk, ks, lane, false);
 }
 
 // ---------------- shared-only kernels (h_shared = h + n_routed * inter) ----------------
@@ -229,7 +237,7 @@ kernel void q_moe_down_s(device const float* h_s [[buffer(0)]], device float* y 
     for (int r = 0; r < NR; r++)
       acc[r] += QS::dot(ds + (ulong)min(row0 + r, a.dim - 1) * a.rb_d_s + ib * QS::BB, sub, xr);
   }
-  q_down_epilogue<NR>(acc, row0, a.dim, y, red, rs, kk, ks, lane);
+  q_down_epilogue<NR>(acc, row0, a.dim, y, red, rs, kk, ks, lane, a.overwrite != 0);
 }
 
 #define Q_MOE_R_INST1(QR, name, NR)                                                                                \

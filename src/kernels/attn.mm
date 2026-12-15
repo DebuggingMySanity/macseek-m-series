@@ -102,29 +102,31 @@ void init(State& s, const Options& o) {
   const int nmax = o.max_chunk, nq2 = (nmax + 1) / 2 * 2;
   const int max_blocks = (o.max_pos + kCandBS - 1) / kCandBS;
   s.mask_words = (max_blocks + 31) / 32;
-  s.chunk_kv = d.alloc((size_t)nmax * kD * 2, "attn.chunk_kv");
+  // Write-before-read scratch buffers don't need startup memset (OS zero-pages on demand, saving ~1 GiB RSS in decode).
+  auto AS = [&](size_t bytes, const char* lbl) { return d.alloc(bytes, lbl, false); };
+  s.chunk_kv = AS((size_t)nmax * kD * 2, "attn.chunk_kv");
   const int max_splits = (kWin + kTopk + 15) / 16;
-  s.part = d.alloc((size_t)max_splits * kH * kD * 4, "attn.part");
-  s.ml = d.alloc((size_t)max_splits * kH * 8, "attn.ml");
-  s.dec_scores = d.alloc((size_t)(o.max_pos + kRowPad) * 4, "attn.dec_scores");
-  s.dec_bscores = d.alloc((size_t)(max_blocks + kRowPad) * 4, "attn.dec_bscores");
-  s.topk = d.alloc((size_t)nmax * kTopk * 4, "attn.topk");
+  s.part = AS((size_t)max_splits * kH * kD * 4, "attn.part");
+  s.ml = AS((size_t)max_splits * kH * 8, "attn.ml");
+  s.dec_scores = AS((size_t)(o.max_pos + kRowPad) * 4, "attn.dec_scores");
+  s.dec_bscores = AS((size_t)(max_blocks + kRowPad) * 4, "attn.dec_bscores");
+  s.topk = AS((size_t)nmax * kTopk * 4, "attn.topk");
   s.dec_hist = d.alloc(2 * 4096 * 4, "attn.dec_hist");
   s.dec_ctl = d.alloc(2 * 4 * 4, "attn.dec_ctl");
   s.dec_sel = d.alloc(2 * 2048 * 4, "attn.dec_sel");
-  s.dec_cand = d.alloc((size_t)2 * o.dec_cand_cap * 8, "attn.dec_cand");
+  s.dec_cand = AS((size_t)2 * o.dec_cand_cap * 8, "attn.dec_cand");
   s.cand_list = d.alloc((size_t)kCandBlocks * 4, "attn.cand_list");
-  s.cand_mask = d.alloc((size_t)nmax * s.mask_words * 4, "attn.cand_mask");
-  s.Qi = d.alloc((size_t)nq2 * kIH * kID * 2, "attn.Qi");
-  s.wq = d.alloc((size_t)nq2 * kIH * 4, "attn.wq");
-  s.S = d.alloc((size_t)nmax * o.key_chunk * 4, "attn.S");
-  s.BS = d.alloc((size_t)nmax * (o.key_chunk / 8) * 4, "attn.BS");
-  s.Rk = d.alloc((size_t)nmax * kTopk * 4, "attn.Rk");
-  s.Ri = d.alloc((size_t)nmax * kTopk * 4, "attn.Ri");
-  s.Rc = d.alloc((size_t)nmax * 4, "attn.Rc");
-  s.Bk = d.alloc((size_t)nmax * kCandBlocks * 4, "attn.Bk");
-  s.Bi = d.alloc((size_t)nmax * kCandBlocks * 4, "attn.Bi");
-  s.Bc = d.alloc((size_t)nmax * 4, "attn.Bc");
+  s.cand_mask = AS((size_t)nmax * s.mask_words * 4, "attn.cand_mask");
+  s.Qi = AS((size_t)nq2 * kIH * kID * 2, "attn.Qi");
+  s.wq = AS((size_t)nq2 * kIH * 4, "attn.wq");
+  s.S = AS((size_t)nmax * o.key_chunk * 4, "attn.S");
+  s.BS = AS((size_t)nmax * (o.key_chunk / 8) * 4, "attn.BS");
+  s.Rk = AS((size_t)nmax * kTopk * 4, "attn.Rk");
+  s.Ri = AS((size_t)nmax * kTopk * 4, "attn.Ri");
+  s.Rc = AS((size_t)nmax * 4, "attn.Rc");
+  s.Bk = AS((size_t)nmax * kCandBlocks * 4, "attn.Bk");
+  s.Bi = AS((size_t)nmax * kCandBlocks * 4, "attn.Bi");
+  s.Bc = AS((size_t)nmax * 4, "attn.Bc");
   if (o.pf_mpp && o.pf_fold_softmax && nmax > 1) {
     Buffer r = d.alloc(128 * 4, "attn.chk");
     { Enc e; e.set_pipeline("attn_pf2_layout_check"); e.set_buffer(0, r); e.dispatch_groups(1, 1, 1, 128); e.wait(); }
@@ -137,10 +139,10 @@ void init(State& s, const Options& o) {
   if ((o.pf_mpp && nmax > 1) || o.dec_mpp) {
     // folded path: two scratch sets of pf2_qblock queries (software pipeline); 3-kernel path: one set of pf_qblock
     const size_t qb = s.pf_fold_ok && !o.dec_mpp ? 2 * (size_t)std::min(o.pf2_qblock, nmax) : (size_t)std::min(o.pf_qblock, nmax);
-    s.pfQ = d.alloc(qb * kH * kD * 2, "attn.pfQ");
-    if (!s.pf_fold_ok || o.dec_mpp) s.pfS = d.alloc(qb * kH * (kWin + kTopk) * 4, "attn.pfS");
-    s.pfP = d.alloc(qb * kH * (kWin + kTopk) * 2, "attn.pfP");
-    if (s.pf_fold_ok) s.pfML = d.alloc(qb * ((kWin + kTopk) / 64) * kH * 8, "attn.pfML");
+    s.pfQ = AS(qb * kH * kD * 2, "attn.pfQ");
+    if (!s.pf_fold_ok || o.dec_mpp) s.pfS = AS(qb * kH * (kWin + kTopk) * 4, "attn.pfS");
+    s.pfP = AS(qb * kH * (kWin + kTopk) * 2, "attn.pfP");
+    if (s.pf_fold_ok) s.pfML = AS(qb * ((kWin + kTopk) / 64) * kH * 8, "attn.pfML");
   }
   if (o.pf_score_reg) {  // verify the cooperative-tensor layout the register epilogue assumes
     Buffer qa = d.alloc(64 * kID * 2, "attn.chk"), kb = d.alloc(128 * kID * 2, "attn.chk"), r = d.alloc(128 * 4, "attn.chk");
@@ -152,8 +154,8 @@ void init(State& s, const Options& o) {
     if (bad) fprintf(stderr, "attn: cooperative-tensor layout differs from the assumed one (%d); using the TG-memory scorer\n", bad);
     d.release(qa); d.release(kb); d.release(r);
   }
-  s.ulist = d.alloc((size_t)(nq2 / 2) * kUnionCap * 4, "attn.ulist");
-  s.ucount = d.alloc((size_t)(nq2 / 2) * 4, "attn.ucount");
+  s.ulist = AS((size_t)(nq2 / 2) * kUnionCap * 4, "attn.ulist");
+  s.ucount = AS((size_t)(nq2 / 2) * 4, "attn.ucount");
   s.dec_cnt = d.alloc(64, "attn.dec_cnt");
 }
 

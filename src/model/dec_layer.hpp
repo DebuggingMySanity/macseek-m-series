@@ -23,6 +23,7 @@ struct LayerW {
   W attn_norm, ffn_norm, q_a, q_a_norm, q_b, kv, kv_norm, o_a, o_b, sinks;
   W c_kv, c_gate, c_norm, idx_qb, idx_proj, idx_k, idx_knorm;
   W gate_inp, bias;
+  Buffer gate_inp_bf16;  // optional bit-exact BF16 copy of gate_inp (when low 16 bits of all F32 weights are 0)
   W sh_gate, sh_up, sh_down;
   W hc_attn_fn, hc_attn_scale, hc_attn_base, hc_ffn_fn, hc_ffn_scale, hc_ffn_base;
   W engram_kv, engram_gate;
@@ -116,7 +117,8 @@ void encode_dec_prologue(Enc& e, DecCtx& c, const Buffer& erow);
 void encode_dec_engram_prepare(Enc& e, DecCtx& c, const Buffer& erow, int s);
 void encode_dec_engram_prepare_both(Enc& e, DecCtx& c, const Buffer& erow);
 // Attention side of layer l for the token at position pos (ends after the router; sub zeroed for the MoE).
-void encode_dec_attn_side(Enc& e, DecCtx& c, int l, int pos);
+// If skip_tail_bar is true (and reorder is on), omits the trailing memoryBarrier since updateFence+endEncoding follows.
+void encode_dec_attn_side(Enc& e, DecCtx& c, int l, int pos, bool skip_tail_bar = false, bool skip_fill_sub = false);
 // MoE of layer l, table variant: routed experts read from `table` ([6][3] device addresses, CPU-filled after rdy).
 // `arena` = buffers the table may point into (made resident). Ends with a barrier.
 void encode_dec_moe_table(Enc& e, DecCtx& c, int l, q::QType t_gate_up, q::QType t_down, const Buffer& table,

@@ -256,30 +256,29 @@ inline bool attn_last_group(device atomic_uint* counter, uint n_groups, ushort t
     attn_sparse_impl<HT, NSG>(q, ring, chunk, ckv, topk, sinks, tab, out, part, ml, a, tg, t, sg, ln, Ks, Sp, Ps,  \
                               As, vflag, Ms, Ls);                                                                  \
     if (!attn_last_group(cnt + tg.x, uint(a.splits), t, &flag)) return;                                           \
-    if (t < 128) {  /* all heads of the group interleaved (independent loads in flight); per head the same    */  \
-      constexpr int HG = 8 * HT; /* operations in the same order as attn_sparse_combine                       */  \
+    if (t < 128) {  /* outer hh loop cuts 56 live float regs down to 7 -> higher occupancy; bit-identical */       \
+      constexpr int HG = 8 * HT;                                                                                   \
       const int hb = int(tg.x) * HG;                                                                               \
-      float sink[HG], M[HG], L[HG];                                                                                \
-      float4 acc[HG];                                                                                              \
-      for (int hh = 0; hh < HG; hh++) { sink[hh] = sinks[hb + hh]; M[hh] = sink[hh]; }                             \
-      for (int s = 0; s < a.splits; s++)                                                                           \
-        for (int hh = 0; hh < HG; hh++) M[hh] = max(M[hh], ml_c[s * ATTN_H + hb + hh].x);                          \
-      for (int hh = 0; hh < HG; hh++) { L[hh] = exp(sink[hh] - M[hh]); acc[hh] = 0; }                              \
-      for (int s = 0; s < a.splits; s++)                                                                           \
-        for (int hh = 0; hh < HG; hh++) {                                                                          \
-          float2 v = ml_c[s * ATTN_H + hb + hh];                                                                   \
-          float w = exp(v.x - M[hh]);                                                                              \
-          L[hh] += w * v.y;                                                                                        \
-          acc[hh] += w * ((coherent(device) device const float4*)(part_c + ((size_t)s * ATTN_H + hb + hh) * ATTN_D))[t]; \
-        }                                                                                                          \
       for (int hh = 0; hh < HG; hh++) {                                                                            \
-        float4 o = acc[hh] / L[hh];                                                                                \
+        const int hgl = hb + hh;                                                                                   \
+        float sink = sinks[hgl];                                                                                   \
+        float M = sink;                                                                                            \
+        for (int s = 0; s < a.splits; s++) M = max(M, ml_c[s * ATTN_H + hgl].x);                                   \
+        float L = exp(sink - M);                                                                                   \
+        float4 acc = 0;                                                                                            \
+        for (int s = 0; s < a.splits; s++) {                                                                       \
+          float2 v = ml_c[s * ATTN_H + hgl];                                                                       \
+          float w = exp(v.x - M);                                                                                  \
+          L += w * v.y;                                                                                            \
+          acc += w * ((coherent(device) device const float4*)(part_c + ((size_t)s * ATTN_H + hgl) * ATTN_D))[t];   \
+        }                                                                                                          \
+        float4 o = acc / L;                                                                                        \
         if (t >= 112) {                                                                                            \
           int pi = 2 * (t - 112);                                                                                  \
           o.xy = attn_rot_inv(o.xy, tab[(size_t)a.start * 32 + pi]);                                               \
           o.zw = attn_rot_inv(o.zw, tab[(size_t)a.start * 32 + pi + 1]);                                           \
         }                                                                                                          \
-        ((device float4*)(out + (size_t)(hb + hh) * ATTN_D))[t] = o;                                               \
+        ((device float4*)(out + (size_t)hgl * ATTN_D))[t] = o;                                                     \
       }                                                                                                            \
     }                                                                                                              \
     if (t == 0) atomic_store_explicit(cnt + tg.x, 0u, memory_order_relaxed);                                      \

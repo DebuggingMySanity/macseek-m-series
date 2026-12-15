@@ -80,7 +80,7 @@ void encode_hc_mean(Enc& e, Buffer h, Buffer out, int n);  // out[t][d] = mean_j
 // Decode, fused F32 matvec (ffn_gate_inp [384][5120]) + sqrt(softplus) + bias top-6 + normalize*1.5, 1 dispatch.
 // ids int32 [6], w f32 [6] (descending by score+bias). Shared storage: CPU reads ids via Buffer::cpu() once the GPU
 // work is complete (use a split command buffer / MTLSharedEvent for mid-token expert fetch).
-void encode_router_fused(Enc& e, Buffer x, Buffer W, Buffer bias, Buffer ids, Buffer w, const Scratch& s);
+void encode_router_fused(Enc& e, Buffer x, Buffer W, Buffer bias, Buffer ids, Buffer w, const Scratch& s, bool bf16 = false);
 // From precomputed logits [n][384] (any n).
 void encode_router_topk(Enc& e, Buffer logits, Buffer bias, Buffer ids, Buffer w, int n);
 // Prefill grouped-GEMM routing tables, deterministic: entries (t,k) = t*6+k sorted by expert, then entry index.

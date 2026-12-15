@@ -121,6 +121,27 @@ int main() {
     for (int i = 1; i < R; i++) bad += memcmp((char*)sid.cpu() + i * 24, sid.cpu(), 24) || memcmp((char*)sw.cpu() + i * 24, sw.cpu(), 24);
     printf("router_fused %d-dispatch stress: %s (%d differ)\n", R, bad ? "FAIL" : "ok", bad);
     ok &= bad == 0;
+    if (pass == 1) {
+      // Bitwise check: verify real blk.0.ffn_gate_inp is exact BF16 and arch_router_fused_bf16 is bit-identical to F32.
+      uint32_t lo = 0;
+      std::vector<uint16_t> Wbf(W.size());
+      const uint32_t* wu = (const uint32_t*)W.data();
+      for (size_t i = 0; i < W.size(); i++) { lo |= (wu[i] & 0xFFFFu); Wbf[i] = (uint16_t)(wu[i] >> 16); }
+      if (lo == 0) {
+        Buffer bWbf = up(Wbf.data(), Wbf.size() * 2);
+        Buffer bid_bf = d.alloc(24), bw_bf = d.alloc(24);
+        std::vector<float> ref_log(384);
+        { Enc e; arch::encode_router_fused(e, bx, bW, bb, bid, bw, s, false); e.wait(); }
+        memcpy(ref_log.data(), s.router_logits.cpu(), 384 * 4);
+        { Enc e; arch::encode_router_fused(e, bx, bWbf, bb, bid_bf, bw_bf, s, true); e.wait(); }
+        bool exact = memcmp(ref_log.data(), s.router_logits.cpu(), 384 * 4) == 0 &&
+                     memcmp(bid.cpu(), bid_bf.cpu(), 24) == 0 && memcmp(bw.cpu(), bw_bf.cpu(), 24) == 0;
+        printf("router_fused_bf16 real blk.0 bitwise == F32: %s\n", exact ? "ok" : "FAIL");
+        ok &= exact;
+      } else {
+        printf("router_fused_bf16 skipped (real blk.0 has non-zero low 16 bits)\n");
+      }
+    }
   }
   printf(ok ? "test_arch_router: ALL OK\n" : "test_arch_router: FAILED\n");
   return ok ? 0 : 1;

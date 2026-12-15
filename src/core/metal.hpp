@@ -20,7 +20,7 @@ struct Buffer {
 class Device {
  public:
   static Device& get();                       // process-wide singleton; loads $MACSEEK_METALLIB or the build-time default (build/macseek.metal bundled source, compiled at startup; a .metallib path is also accepted)
-  Buffer alloc(size_t bytes, const char* label = nullptr);          // shared storage, zero-filled, owned by Device
+  Buffer alloc(size_t bytes, const char* label = nullptr, bool prefault = true);          // shared storage, owned by Device
   Buffer wrap(void* page_aligned_ptr, size_t bytes, const char* label = nullptr);  // no-copy shared buffer
   void   release(Buffer& b);
   void*  pipeline(const std::string& fn);     // cached id<MTLComputePipelineState>; aborts with a message if missing

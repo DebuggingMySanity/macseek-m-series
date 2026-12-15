@@ -94,15 +94,22 @@ void encode_hc_step(Enc& e, const HcStep& a, const Scratch& s) {
   const Buffer h_new = has_post ? a.h_out : a.h_in;
   HcMode mode = hc_mode();
   if (a.n == 1 && mode != HcMode::Rows) {
-    const uint32_t T = hc_threads();
-    P.n_groups = kDim / T;
+    const uint32_t chunk = hc_threads();
+    P.n_groups = kDim / chunk;
     P.fused = mode == HcMode::Fused ? 1u : 0u;
     // mix-row splits (fused decode step, h_out a different buffer than h_in: other splits read h_in while split 0
-    // writes h_out). Bit-identical to 1 split.
+    // writes h_out). Bit-identical to 1 split; nv = (kDim/4)/n_groups is fixed regardless of T.
     int S = a.row_splits > 0 ? a.row_splits : options().hc_row_splits;
     const bool inplace = has_post && a.h_in.buf == a.h_out.buf && a.h_in.off == a.h_out.off;
+    P.safe_inplace = (safe && inplace) ? 1u : 0u;
     if (S < 1 || 24 % S != 0 || !has_mixes || inplace || mode != HcMode::Fused) S = 1;
     P.row_splits = (uint32_t)S;
+    // Size threadgroup to match rows/split (0 idle simdgroups) while keeping 10 fixed dim-chunks for bit-exactness.
+    uint32_t T = chunk;
+    if (S > 1 && has_mixes && !inplace) {
+      uint32_t rows_per_split = 24u / (uint32_t)S;
+      T = std::min(chunk, std::max(128u, rows_per_split * 32u));
+    }
     e.set_pipeline(p_step);
     e.set_buffer(0, a.h_in);
     e.set_buffer(1, has_post ? a.h_out : s.dummy);
@@ -170,11 +177,12 @@ void encode_hc_mean(Enc& e, Buffer h, Buffer out, int n) {
   e.dispatch_threads(n * kDim, 1, 1, 256);
 }
 
-void encode_router_fused(Enc& e, Buffer x, Buffer W, Buffer bias, Buffer ids, Buffer w, const Scratch& s) {
-  ARCH_PSO(p, "arch_router_fused");
+void encode_router_fused(Enc& e, Buffer x, Buffer W, Buffer bias, Buffer ids, Buffer w, const Scratch& s, bool bf16) {
+  ARCH_PSO(p_f32, "arch_router_fused");
+  ARCH_PSO(p_bf16, "arch_router_fused_bf16");
   const uint32_t G = router_groups();
   RouterParams P{1, G, kRouteScale, 0};
-  e.set_pipeline(p);
+  e.set_pipeline(bf16 ? p_bf16 : p_f32);
   e.set_buffer(0, x);
   e.set_buffer(1, W);
   e.set_buffer(2, bias);

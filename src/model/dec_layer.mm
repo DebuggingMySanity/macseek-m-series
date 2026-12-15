@@ -172,7 +172,7 @@ void encode_dec_prologue(Enc& e, DecCtx& c, const Buffer& erow) {
   for (int s = 0; s < 2; s++) encode_dec_engram_prepare(e, c, erow, s);
 }
 
-void encode_dec_attn_side(Enc& e, DecCtx& c, int l, int pos) {
+void encode_dec_attn_side(Enc& e, DecCtx& c, int l, int pos, bool skip_tail_bar, bool skip_fill_sub) {
   const Config& cfg = *c.cfg;
   const LayerW& L = (*c.L)[l];
   const DecBufs& B = c.B;
@@ -269,7 +269,11 @@ void encode_dec_attn_side(Enc& e, DecCtx& c, int l, int pos) {
     bar(e, c);
   }
   // ---- router (+ next-layer expert prediction: logits only) ----
-  if (!sk(c, kSkipRouter)) arch::encode_router_fused(e, B.x, L.gate_inp.b, L.bias.b, B.rids, B.rw, asc);
+  if (!sk(c, kSkipRouter)) {
+    static const bool use_bf16 = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
+    const bool bf16 = use_bf16 && (bool)L.gate_inp_bf16;
+    arch::encode_router_fused(e, B.x, bf16 ? L.gate_inp_bf16 : L.gate_inp.b, L.bias.b, B.rids, B.rw, asc, bf16);
+  }
   if (o.pred_on && !sk(c, kSkipPred))
     for (int d = 1; d <= o.pred_depth && l + d < cfg.n_layers; d++) {
       const W& g = (o.pred_q8 && c.pred_w && !c.pred_w->empty()) ? (*c.pred_w)[l + d] : (*c.L)[l + d].gate_inp;
@@ -277,7 +281,7 @@ void encode_dec_attn_side(Enc& e, DecCtx& c, int l, int pos) {
     }
   for (int k = 0; k < o.probe_dispatches; k++) fill0(e, asc.dummy.sub(16 * (k % 8), 16), 4);   // PROFILING probe
   // the MoE accumulates into sub (consumed by the hc step above): zero it in the router stage with `reorder`
-  if (o.reorder && !sk(c, kSkipFill)) fill0(e, B.sub, 5120);
+  if (o.reorder && !skip_fill_sub && !sk(c, kSkipFill)) fill0(e, B.sub, 5120);
   if (o.sgu_router && !sk(c, kSkipMoeShared)) {   // shared expert gate/up next to the router (needs only x)
     q::MoeDecodeArgs m;
     m.n_routed = 6; m.weights = B.rw; m.has_shared = true; m.t_shared = L.sh_gate.t;
@@ -287,8 +291,8 @@ void encode_dec_attn_side(Enc& e, DecCtx& c, int l, int pos) {
     m.gu_nr = o.moe_gu_nr; m.gu_rsg = o.moe_gu_rsg;
     q::encode_moe_decode_table_part(e, m, B.moe_scratch, q::MoePart::SharedGu);
   }
-  bar(e, c);
-  if (!o.reorder && !sk(c, kSkipFill)) fill0(e, B.sub, 5120);
+  if (!(skip_tail_bar && o.reorder)) bar(e, c);
+  if (!o.reorder && !skip_fill_sub && !sk(c, kSkipFill)) fill0(e, B.sub, 5120);
 }
 
 void encode_dec_moe_table(Enc& e, DecCtx& c, int l, QType t_gate_up, QType t_down, const Buffer& table,
@@ -317,7 +321,7 @@ void encode_dec_moe_table(Enc& e, DecCtx& c, int l, QType t_gate_up, QType t_dow
   bool has_gap = false;
   q::MoePart gap = q::MoePart::Shared, after = q::MoePart::All;
   if (s.mode == 1) { has_gap = !c.o.sgu_router; gap = q::MoePart::SharedGu; after = q::MoePart::AfterSharedGu; }
-  else if (s.mode == 2) { has_gap = true; gap = c.o.sgu_router ? q::MoePart::SharedDown : q::MoePart::Shared; after = q::MoePart::Routed; }
+  else if (s.mode == 2) { has_gap = true; gap = c.o.sgu_router ? q::MoePart::SharedDown : q::MoePart::Shared; after = q::MoePart::Routed; if (!skip_s) m.overwrite_shared = true; }
   else if (c.o.sgu_router) after = q::MoePart::AfterSharedGu;
   // sgu_router 2: the shared down projection runs after the go wait, concurrently with the routed gate/up (same
   // accumulation order into y: shared down completes before the routed down's stage)

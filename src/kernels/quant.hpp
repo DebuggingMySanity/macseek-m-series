@@ -67,6 +67,7 @@ struct MoeDecodeArgs {
   // launch shape overrides of the table variants (0 = MACSEEK_MOE_* env / default). Rows per simdgroup (nr) and
   // row-simdgroups per threadgroup (rsg) do not change any row's summation order: results are bit-identical.
   int gu_nr = 0, gu_rsg = 0, d_nr = 0, d_rsg = 0;
+  bool overwrite_shared = false;   // when true, SharedDown overwrites y instead of += (saves fill0 when shared runs first)
 };
 size_t moe_decode_scratch_bytes();
 // Two dispatches (gate+up+swiglu for all experts incl. shared, then down for all experts accumulated into y) with a
