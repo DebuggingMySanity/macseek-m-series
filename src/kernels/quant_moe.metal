@@ -195,8 +195,14 @@ kernel void q_moe_down_t_r(device const float* h [[buffer(0)]], device float* y 
     float4 xr[QR::X4];
     QR::load_x(h + e * a.inter + ib * QR::QK, sub, xr);
     const ulong boff = ib * QR::BB;
-    for (int r = 0; r < NR; r++)
-      acc[r] += QR::dot(D + roff[r] + boff, sub, xr);
+    if constexpr (QR::HAS_RAW_HDR) {
+      typename QR::RawHdr rh[NR];
+      _Pragma("unroll") for (int r = 0; r < NR; r++) rh[r] = QR::load_raw(D + roff[r] + boff, sub);
+      _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r] += QR::dot_raw(rh[r], sub, xr);
+    } else {
+      for (int r = 0; r < NR; r++)
+        acc[r] += QR::dot(D + roff[r] + boff, sub, xr);
+    }
     ib += step;
     if (ib >= nb) { ib -= nb; e++; if (e < a.n_routed) D = tbl[e].d; }
   }
@@ -619,8 +625,14 @@ kernel void q_moe_down_t_r_b(device const float* h [[buffer(0)]], device float* 
     float4 xr[QR::X4];
     QR::load_x(ht + e * a.inter + ib * QR::QK, sub, xr);
     const ulong boff = ib * QR::BB;
-    for (int r = 0; r < NR; r++)
-      acc[r] += QR::dot(D + roff[r] + boff, sub, xr);
+    if constexpr (QR::HAS_RAW_HDR) {
+      typename QR::RawHdr rh[NR];
+      _Pragma("unroll") for (int r = 0; r < NR; r++) rh[r] = QR::load_raw(D + roff[r] + boff, sub);
+      _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r] += QR::dot_raw(rh[r], sub, xr);
+    } else {
+      for (int r = 0; r < NR; r++)
+        acc[r] += QR::dot(D + roff[r] + boff, sub, xr);
+    }
     ib += step;
     if (ib >= nb) { ib -= nb; e++; if (e < a.n_routed) D = tblt[e].d; }
   }

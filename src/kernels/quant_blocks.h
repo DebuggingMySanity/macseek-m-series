@@ -352,6 +352,23 @@ struct QB_IQ1S_T {
       w[2 * g + 1] = dl * (float4(as_type<half4>(e.zw)) + delta);
     }
   }
+  static constexpr constant bool HAS_RAW_HDR = true;
+  struct RawHdr { half d; ushort qh; uint qs; };
+  static inline RawHdr load_raw(device const uchar* b, ushort sub) {
+    const int ib = (EPL * sub) >> 5, l0 = ((EPL * sub) & 31) >> 3;
+    return RawHdr{as_type<half>(q_ld16(b)), q_ld16(b + 34 + 2 * ib), qsbytes(b, ib, l0)};
+  }
+  static inline float dot_raw(RawHdr h, ushort sub, thread const float4* xr) {
+    const int l0 = ((EPL * sub) & 31) >> 3;
+    const uint qh = uint(h.qh), qs = h.qs;
+    float s = 0;
+    for (int g = 0; g < G; g++) {
+      const uint4 e = q_tbl4(q_iq1s_gridh, ((qs >> (8 * g)) & 0xFF) | (((qh >> (3 * (l0 + g))) & 7) << 8));
+      s += metal::dot(float4(as_type<half4>(e.xy)), xr[2 * g]) + metal::dot(float4(as_type<half4>(e.zw)), xr[2 * g + 1]);
+    }
+    const float dl = float(h.d) * float(2 * ((qh >> 12) & 7) + 1);
+    return dl * (s + ((qh & 0x8000) ? -0.125f : 0.125f) * xr[EPL / 4].x);
+  }
   static inline float dot(device const uchar* b, ushort sub, thread const float4* xr) {
     const int ib = (EPL * sub) >> 5, l0 = ((EPL * sub) & 31) >> 3;
     const uint qh = q_ld16(b + 34 + 2 * ib), qs = qsbytes(b, ib, l0);
@@ -421,6 +438,21 @@ struct QB_IQ2XXS_T {
       w[2 * g] = db * float4(as_type<half4>(e.xy)); w[2 * g + 1] = db * float4(as_type<half4>(e.zw));
     }
   }
+  static constexpr constant bool HAS_RAW_HDR = true;
+  struct RawHdr { half d; uint a1, idx; };
+  static inline RawHdr load_raw(device const uchar* b, ushort sub) {
+    const int ib = (EPL * sub) >> 5, l0 = ((EPL * sub) & 31) >> 3;
+    return RawHdr{as_type<half>(q_ld16(b)), q_ld32(b + 6 + 8 * ib), idxbytes(b, ib, l0)};
+  }
+  static inline float dot_raw(RawHdr h, ushort sub, thread const float4* xr) {
+    const int l0 = ((EPL * sub) & 31) >> 3;
+    float s = 0;
+    for (int g = 0; g < G; g++) {
+      const uint4 e = sgrid((h.idx >> (8 * g)) & 0xFF, h.a1, l0 + g);
+      s += metal::dot(float4(as_type<half4>(e.xy)), xr[2 * g]) + metal::dot(float4(as_type<half4>(e.zw)), xr[2 * g + 1]);
+    }
+    return float(h.d) * (0.5f + float(h.a1 >> 28)) * 0.25f * s;
+  }
   static inline float dot(device const uchar* b, ushort sub, thread const float4* xr) {
     const int ib = (EPL * sub) >> 5, l0 = ((EPL * sub) & 31) >> 3;
     const uint a1 = q_ld32(b + 6 + 8 * ib), idx = idxbytes(b, ib, l0);
@@ -469,6 +501,7 @@ struct QB_IQ2XXS_T {
 // ---------------- IQ1_M {qs[32]; qh[16]; u16 scales[4]} 56 B. 16 lanes -> 16 elements (one scale half) per lane ----
 struct QB_IQ1M {
   static constexpr constant int QK = 256, BB = 56, LPB = 16, EPL = 16, X4 = 5;
+  static constexpr constant bool HAS_RAW_HDR = false;
   static constexpr constant bool EXACT_DOT_B = false;
   static inline ushort pos(ushort sub, ushort i) { return 16 * sub + i; }
   static inline void load_x(device const float* xb, ushort sub, thread float4* xr) {
@@ -560,6 +593,7 @@ struct QB_IQ1M {
 // ---------------- IQ2_XS {half d; u16 qs[32]; u8 scales[8]} 74 B. 16 lanes -> 16 elements (one scale nibble) ----
 struct QB_IQ2XS {
   static constexpr constant int QK = 256, BB = 74, LPB = 16, EPL = 16, X4 = 4;
+  static constexpr constant bool HAS_RAW_HDR = false;
   static constexpr constant bool EXACT_DOT_B = false;
   static inline ushort pos(ushort sub, ushort i) { return 16 * sub + i; }
   static inline void load_x(device const float* xb, ushort sub, thread float4* xr) {
