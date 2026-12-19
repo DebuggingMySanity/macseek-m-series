@@ -268,6 +268,10 @@ Q_MOE_R_ALL(QB_IQ1S, "iq1_s")
 Q_MOE_R_ALL(QB_IQ1M, "iq1_m")
 Q_MOE_R_ALL(QB_IQ2XXS, "iq2_xxs")
 Q_MOE_R_ALL(QB_IQ2XS, "iq2_xs")
+Q_MOE_R_ALL(QB_Q2K, "q2_k")
+Q_MOE_R_ALL(QB_Q3K, "q3_k")
+Q_MOE_R_ALL(QB_Q4K, "q4_k")
+Q_MOE_R_ALL(QB_MXFP4, "mxfp4")
 
 #define Q_MOE_S_INST1(QS, name, NR)                                                                                \
   template [[host_name("q_moe_gu_s_" name "_r" #NR)]] kernel void q_moe_gu_s<QS, NR>(                              \
@@ -683,3 +687,7 @@ Q_MOE_RB_ALL(QB_IQ1S, "iq1_s")
 Q_MOE_RB_ALL(QB_IQ1M, "iq1_m")
 Q_MOE_RB_ALL(QB_IQ2XXS, "iq2_xxs")
 Q_MOE_RB_ALL(QB_IQ2XS, "iq2_xs")
+Q_MOE_RB_ALL(QB_Q2K, "q2_k")
+Q_MOE_RB_ALL(QB_Q3K, "q3_k")
+Q_MOE_RB_ALL(QB_Q4K, "q4_k")
+Q_MOE_RB_ALL(QB_MXFP4, "mxfp4")

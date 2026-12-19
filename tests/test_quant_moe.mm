@@ -29,6 +29,14 @@ int main() {
       {QType::IQ2_XXS, QType::IQ1_M, QType::Q5_K, 6, true, 1.f},
       {QType::IQ2_XS, QType::IQ2_XS, QType::Q5_K, 6, true, 1.f},
       {QType::IQ2_XS, QType::IQ2_XXS, QType::Q5_K, 6, true, 1.f},
+      {QType::Q2_K, QType::Q2_K, QType::Q5_K, 6, true, 1.f},
+      {QType::Q3_K, QType::Q3_K, QType::Q5_K, 6, true, 1.f},
+      {QType::Q2_K, QType::Q3_K, QType::Q5_K, 6, true, 1.f},
+      {QType::Q3_K, QType::Q2_K, QType::Q5_K, 6, true, 1.f},
+      {QType::Q2_K, QType::Q4_K, QType::Q5_K, 6, true, 1.f},
+      {QType::Q4_K, QType::Q4_K, QType::Q5_K, 6, true, 1.f},
+      {QType::MXFP4, QType::MXFP4, QType::Q8_0, 6, true, 1.f},
+      {QType::Q3_K, QType::MXFP4, QType::Q8_0, 6, true, 1.f},
       {QType::IQ2_XXS, QType::IQ2_XXS, QType::Q8_0, 3, false, 1.f},
       {QType::IQ1_S, QType::IQ1_S, QType::Q6_K, 0, true, 1.f},
       {QType::IQ1_S, QType::IQ1_S, QType::Q6_K, 6, true, 40.f},  // drives gate/up past the +-10 clamps
@@ -111,7 +119,8 @@ int main() {
         v[i] = ((float)(int32_t)(seed >> 33) / 1073741824.f) * 0.5f;
       }
     };
-    for (mq::QType qt : {mq::QType::Q6_K, mq::QType::Q5_K, mq::QType::Q8_0, mq::QType::BF16, mq::QType::F16, mq::QType::F32}) {
+    for (mq::QType qt : {mq::QType::Q6_K, mq::QType::Q5_K, mq::QType::Q4_K, mq::QType::Q3_K, mq::QType::Q2_K,
+                         mq::QType::Q8_0, mq::QType::MXFP4, mq::QType::BF16, mq::QType::F16, mq::QType::F32}) {
       const int R = 512, C = 1280;
       auto W = ref::random_blocks(qt, (int64_t)R * C, 99);
       std::vector<float> X(N * C); fill_r(X, 101);
@@ -166,7 +175,7 @@ int main() {
       dev.release(scr1); dev.release(scrn); dev.release(dummy);
     }
     // Routed MoE verify (with shared expert ids across tokens!)
-    for (mq::QType qt : {mq::QType::IQ1_S, mq::QType::IQ2_XXS}) {
+    for (mq::QType qt : {mq::QType::IQ1_S, mq::QType::IQ2_XXS, mq::QType::Q2_K, mq::QType::Q3_K, mq::QType::Q4_K, mq::QType::MXFP4}) {
       const int NU = 8;
       std::vector<std::vector<uint8_t>> G(NU), U(NU), Dn(NU);
       size_t gsz = mq::row_bytes(qt, D) * (size_t)I, dsz = mq::row_bytes(qt, I) * (size_t)D;
@@ -235,6 +244,7 @@ int main() {
       int maxu = 0; float maxd = 0; const float *f1 = (const float*)bY1.cpu(), *fn = (const float*)bYn.cpu();
       for (int i = 0; i < N * D; i++) if (u1[i] != un[i]) { diff++; maxu = std::max(maxu, std::abs((int)u1[i] - (int)un[i])); maxd = std::max(maxd, std::fabs(f1[i] - fn[i])); }
       printf("  bitwise moe_verify %-7s (n=%d): %d/%d differ max_ulp=%d max_abs=%.2e %s\n", mq::type_name(qt), N, diff, N * D, maxu, maxd, diff ? "DIFF" : "BIT-EXACT");
+      if (diff) fails++;
       dev.release(arena); dev.release(bX); dev.release(bW); dev.release(bY1); dev.release(bYn);
       dev.release(scr1); dev.release(scrn); dev.release(ptbl); dev.release(utbl); dev.release(indb);
     }

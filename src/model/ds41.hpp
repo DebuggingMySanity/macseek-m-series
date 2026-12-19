@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include "core/metal.hpp"
+#include "kernels/quant_types.hpp"
 #include "model/config.hpp"
 
 namespace ms {
@@ -123,5 +124,8 @@ class Model {
   std::unique_ptr<EngramHashParams> ehp_;
   std::unique_ptr<EngramHasher> hasher_;
 };
+
+// Convert a [128, 512] indexer.attn_k tensor from Q8_0 / F16 / F32 / BF16 into raw BF16 [128][512] for attn_kv.metal.
+void normalize_idx_k_bf16(q::QType src_type, const void* src_bytes, uint16_t* dst_bf16);
 
 }  // namespace ms::ds41

@@ -84,6 +84,24 @@ kernel void arch_iq4nl_rows(device const uchar* src [[buffer(0)]],
   o[j + 16] = d * arch_kvalues_iq4nl[q >> 4];
 }
 
+// Q4_K rows -> F32. A row = 256 values = 1 block of {f16 d, dmin; sc[12]; qs[128]} (144 B).
+// grid: n_rows * 256 threads.
+kernel void arch_q4k_rows(device const uchar* src [[buffer(0)]],
+                          device float* dst [[buffer(1)]],
+                          constant uint2& nr_stride [[buffer(2)]],
+                          uint i [[thread_position_in_grid]]) {
+  const uint row = i >> 8, idx = i & 255;
+  if (row >= nr_stride.x) return;
+  device const uchar* blk = src + (ulong)row * nr_stride.y;
+  const uint c = idx >> 6, hf = (idx >> 5) & 1, l = idx & 31, is = 2 * c + hf;
+  const float d = float(*(device const half*)blk);
+  const float dm = float(*(device const half*)(blk + 2));
+  const uint sc = is < 4 ? (blk[4 + is] & 63u) : ((blk[8 + is] & 0x0Fu) | ((blk[is] >> 6) << 4));
+  const uint mn = is < 4 ? (blk[8 + is] & 63u) : ((blk[8 + is] >> 4) | ((blk[4 + is] >> 6) << 4));
+  const uint ql = (blk[16 + 32 * c + l] >> (4 * hf)) & 0x0Fu;
+  dst[(ulong)row * 256 + idx] = (d * float(sc)) * float(ql) - (dm * float(mn));
+}
+
 // Q3_K rows -> F32. A row = 256 values = 1 block of {hm[32]; qs[64]; sc[12]; f16 d} (110 B).
 // grid: n_rows * 256 threads.
 kernel void arch_q3k_rows(device const uchar* src [[buffer(0)]],
@@ -177,6 +195,22 @@ kernel void arch_embed_q5k(device const uchar* rows [[buffer(0)]],
   const uint ql = (blk[48 + 32 * c + l] >> (4 * hf)) & 0x0Fu;
   const uint qh = (blk[16 + l] & (1u << is)) ? 16u : 0u;
   const float y = (d * float(sc)) * float(ql + qh) - (dm * float(mn));
+  device float* o = h + (ulong)t * p.copies * p.dim + elem;
+  for (uint cp = 0; cp < p.copies; cp++) o[cp * p.dim] = y;
+}
+
+// Q8_0 rows -> F32, replicated `copies` times: h[t][c][0..dim). Block (32 values, 34 B): {f16 d; int8 qs[32]}.
+// grid: n_tokens * dim threads.
+kernel void arch_embed_q8_0(device const uchar* rows [[buffer(0)]],
+                            device float* h [[buffer(1)]],
+                            constant ArchEmbedParams& p [[buffer(2)]],
+                            uint i [[thread_position_in_grid]]) {
+  const uint t = i / p.dim;
+  if (t >= p.n_tokens) return;
+  const uint elem = i - t * p.dim, b = elem >> 5, j = elem & 31;
+  device const uchar* blk = rows + (ulong)t * p.row_stride + b * 34;
+  const float d = float(*(device const half*)blk);
+  const float y = float(((device const char*)blk)[2 + j]) * d;
   device float* o = h + (ulong)t * p.copies * p.dim + elem;
   for (uint cp = 0; cp < p.copies; cp++) o[cp * p.dim] = y;
 }

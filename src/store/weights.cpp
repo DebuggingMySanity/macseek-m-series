@@ -51,12 +51,15 @@ Weights::Weights(const Gguf& g, const WeightsOptions& o) {
   }
   std::sort(sel.begin(), sel.end(), [](auto a, auto b) { return a->split != b->split ? a->split < b->split : a->offset < b->offset; });
 
-  // 2. contiguous runs (merge gaps <= 256 KiB: cheaper to read through than to split a request)
+  // 2. contiguous runs (merge gaps <= 256 KiB unless merging would exceed maxbuf)
+  size_t maxbuf = o.max_buffer_bytes ? o.max_buffer_bytes : std::min<size_t>(Device::get().max_buffer_length(), 16ull << 30);
+  maxbuf = rdown(maxbuf, kPage);
   struct Run { int split; uint64_t lo, hi; size_t t0, t1; uint64_t arena_off; int buf; };
   std::vector<Run> runs;
   for (size_t i = 0; i < sel.size(); i++) {
     const TensorInfo* t = sel[i];
-    if (!runs.empty() && runs.back().split == t->split && t->offset <= runs.back().hi + (256 << 10)) {
+    if (!runs.empty() && runs.back().split == t->split && t->offset <= runs.back().hi + (256 << 10) &&
+        rup(std::max(runs.back().hi, t->offset + t->nbytes), kPage) - rdown(runs.back().lo, kPage) <= maxbuf) {
       runs.back().hi = std::max(runs.back().hi, t->offset + t->nbytes);
       runs.back().t1 = i + 1;
     } else {
@@ -64,8 +67,6 @@ Weights::Weights(const Gguf& g, const WeightsOptions& o) {
     }
   }
   // 3. arena layout: each run gets [rdown(lo), rup(hi)) at a 16K-aligned arena offset; runs packed into buffers
-  size_t maxbuf = o.max_buffer_bytes ? o.max_buffer_bytes : std::min<size_t>(Device::get().max_buffer_length(), 16ull << 30);
-  maxbuf = rdown(maxbuf, kPage);
   std::vector<std::pair<uint64_t, uint64_t>> buf_ranges;   // arena [start, end)
   uint64_t pos = 0;
   for (auto& r : runs) {

@@ -279,6 +279,7 @@ void encode_engram_gate(Enc& e, Buffer h, Buffer kv, Buffer w, int n, const Scra
 
 void encode_engram_rows(Enc& e, int gtype, Buffer src, uint32_t row_stride, Buffer dst, int n_rows) {
   ARCH_PSO(p_iq4, "arch_iq4nl_rows");
+  ARCH_PSO(p_q4k, "arch_q4k_rows");
   ARCH_PSO(p_q3k, "arch_q3k_rows");
   ARCH_PSO(p_q2k, "arch_q2k_rows");
   uint32_t v[2] = {(uint32_t)n_rows, row_stride};
@@ -286,6 +287,10 @@ void encode_engram_rows(Enc& e, int gtype, Buffer src, uint32_t row_stride, Buff
     e.set_pipeline(p_iq4);
     e.set_buffer(0, src); e.set_buffer(1, dst); e.set_bytes(2, v, sizeof(v));
     e.dispatch_threads(n_rows * 128, 1, 1, 128);
+  } else if (gtype == 12) {  // Q4_K
+    e.set_pipeline(p_q4k);
+    e.set_buffer(0, src); e.set_buffer(1, dst); e.set_bytes(2, v, sizeof(v));
+    e.dispatch_threads(n_rows * 256, 1, 1, 256);
   } else if (gtype == 11) {  // Q3_K
     e.set_pipeline(p_q3k);
     e.set_buffer(0, src); e.set_buffer(1, dst); e.set_bytes(2, v, sizeof(v));
@@ -307,6 +312,7 @@ void encode_iq4nl_rows(Enc& e, Buffer src, uint32_t row_stride, Buffer dst, int 
 void encode_embed(Enc& e, int gtype, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies) {
   ARCH_PSO(p_q6k, "arch_embed_q6k");
   ARCH_PSO(p_q5k, "arch_embed_q5k");
+  ARCH_PSO(p_q80, "arch_embed_q8_0");
   EmbedParams P{(uint32_t)n, row_stride, (uint32_t)copies, (uint32_t)kDim};
   if (gtype == 14) {  // Q6_K
     e.set_pipeline(p_q6k);
@@ -314,6 +320,10 @@ void encode_embed(Enc& e, int gtype, Buffer rows, uint32_t row_stride, Buffer h,
     e.dispatch_threads(n * (kDim / 256) * 64, 1, 1, 256);
   } else if (gtype == 13) {  // Q5_K
     e.set_pipeline(p_q5k);
+    e.set_buffer(0, rows); e.set_buffer(1, h); e.set_value(2, P);
+    e.dispatch_threads(n * kDim, 1, 1, 256);
+  } else if (gtype == 8) {  // Q8_0
+    e.set_pipeline(p_q80);
     e.set_buffer(0, rows); e.set_buffer(1, h); e.set_value(2, P);
     e.dispatch_threads(n * kDim, 1, 1, 256);
   } else {
