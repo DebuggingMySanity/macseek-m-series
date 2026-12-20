@@ -43,7 +43,9 @@ static void test_split() {
   struct Case { QType gu, down, sh; };
   const Case cases[] = {{QType::IQ1_S, QType::IQ1_S, QType::Q6_K}, {QType::IQ1_S, QType::IQ2_XXS, QType::Q8_0},
                         {QType::IQ2_XXS, QType::IQ2_XXS, QType::Q6_K}, {QType::IQ1_M, QType::IQ1_M, QType::Q5_K},
-                        {QType::IQ2_XS, QType::IQ2_XXS, QType::Q5_K}};
+                        {QType::IQ2_XS, QType::IQ2_XXS, QType::Q5_K}, {QType::Q2_K, QType::Q2_K, QType::Q5_K},
+                        {QType::Q3_K, QType::Q3_K, QType::Q5_K}, {QType::Q2_K, QType::Q4_K, QType::Q5_K},
+                        {QType::MXFP4, QType::MXFP4, QType::Q8_0}};
   auto& dev = Device::get();
   id<MTLDevice> mdev = (__bridge id<MTLDevice>)dev.device();
   id<MTLSharedEvent> rdy = [mdev newSharedEvent], go = [mdev newSharedEvent];

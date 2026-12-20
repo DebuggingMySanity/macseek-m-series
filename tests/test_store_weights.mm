@@ -31,7 +31,7 @@ int main() {
   o.filter = [](const ms::TensorInfo& t) {
     return t.name.rfind("blk.0.", 0) == 0 || t.name.rfind("blk.1.", 0) == 0 || t.name.rfind("blk.", 0) != 0;
   };
-  o.max_buffer_bytes = 600 << 20;  // force several MTLBuffers
+  o.max_buffer_bytes = std::max<size_t>(600 << 20, g.at("output.weight").nbytes + (32 << 20));  // force several MTLBuffers
   ms::Weights w(g, o);
   printf("loaded %zu tensors, %.3f GB in %.1f ms (%.2f GB/s), %zu buffers\n", w.all().size(), w.bytes() / 1e9, w.load_ms(), w.gbps(),
          w.buffers().size());

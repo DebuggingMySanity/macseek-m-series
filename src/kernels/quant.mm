@@ -22,9 +22,12 @@ struct QMvArgs {  // must match quant_common.h
 const char* kname(QType t) {
   switch (t) {
     case QType::F32: return "f32"; case QType::F16: return "f16"; case QType::BF16: return "bf16";
-    case QType::Q4_0: return "q4_0"; case QType::Q8_0: return "q8_0"; case QType::Q5_K: return "q5_k"; case QType::Q6_K: return "q6_k";
+    case QType::Q4_0: return "q4_0"; case QType::Q8_0: return "q8_0";
+    case QType::Q2_K: return "q2_k"; case QType::Q3_K: return "q3_k"; case QType::Q4_K: return "q4_k";
+    case QType::Q5_K: return "q5_k"; case QType::Q6_K: return "q6_k";
     case QType::IQ1_S: return "iq1_s"; case QType::IQ1_M: return "iq1_m";
     case QType::IQ2_XXS: return "iq2_xxs"; case QType::IQ2_XS: return "iq2_xs";
+    case QType::MXFP4: return "mxfp4";
     default: return nullptr;
   }
 }
@@ -41,7 +44,7 @@ int gpu_qk(QType t) { return block_elems(t) == 1 ? 256 : block_elems(t); }
 int gpu_lpb(QType t) {
   switch (t) {
     case QType::F32: case QType::F16: case QType::BF16: return 32;
-    case QType::Q4_0: case QType::Q8_0: return 4;
+    case QType::Q4_0: case QType::Q8_0: case QType::MXFP4: return 4;
     default: return 16;
   }
 }
@@ -57,7 +60,7 @@ MvCfg auto_cfg(QType t, int rows, int cols) {
     c.nr = rows >= 1024 ? 4 : 1; c.ks = iters >= 8 ? 2 : 1; c.rsg = 2;
     return c;
   }
-  if (t == QType::Q5_K) {  // higher register pressure: fewer rows/sg keeps occupancy high (bench_qmatvec --sweep)
+  if (t == QType::Q5_K || t == QType::Q4_K) {  // higher register pressure: fewer rows/sg keeps occupancy high (bench_qmatvec --sweep)
     if (cols <= 1536 && rows >= 8192) { c.nr = 2; c.rsg = 2; c.ks = 1; return c; }
     c.nr = 1;
     if (rows >= 65536 || (cols <= 2560 && rows >= 4096)) { c.ks = 1; c.rsg = 4; return c; }
@@ -124,6 +127,7 @@ void encode_matvec_rmsnorm(Enc& e, QType t, const Buffer& W, int rows, int cols,
                            float eps, const Buffer& y, int tiles_per_tg) {
   const char* kn = kname(t);
   if (!kn || t == QType::IQ1_S || t == QType::IQ1_M || t == QType::IQ2_XXS || t == QType::IQ2_XS ||
+      t == QType::Q2_K || t == QType::Q3_K || t == QType::Q4_K || t == QType::Q4_0 || t == QType::MXFP4 ||
       cols % gpu_qk(t) != 0 || cols <= 1024)
     die("matvec_rmsnorm", t, rows, cols);
   const MvCfg a = matvec_cfg(t, rows, cols);
@@ -191,7 +195,7 @@ void encode_matvec_exact_n(Enc& e, QType t, const Buffer& W, int rows, int cols,
   MvCfg a = matvec_cfg(t, rows, cols);
   static const long env_nr = env_int("MACSEEK_MVB_NR", 0), env_nsg = env_int("MACSEEK_MVB_NSG", 0);
   const int nt = n <= 2 ? 2 : n <= 4 ? 4 : n <= 6 ? 6 : 8;
-  const int def_nr = (nt <= 4 && t != QType::Q5_K && rows > 1024) ? 2 : 1;
+  const int def_nr = (nt <= 4 && t != QType::Q5_K && t != QType::Q4_K && rows > 1024) ? 2 : 1;
   int nr = env_nr ? std::min<int>((int)env_nr, nt <= 6 ? 2 : 1) : def_nr;
   if (groups > 1) while (nr > 1 && (rows / groups) % nr != 0) nr /= 2;
   int nsg = env_nsg ? (int)env_nsg : 8;
@@ -271,7 +275,7 @@ void encode_matmul_h(Enc& e, QType t, const Buffer& W, int rows, int cols, const
     std::string dn = std::string("q_deq_f16_") + kn;
     e.set_pipeline(dn.c_str());
     e.set_buffer(0, W); e.set_buffer(1, w16); e.set_bytes(2, d, 16);
-    const int epl = (t == QType::Q8_0) ? 8 : 16;
+    const int epl = (t == QType::Q8_0 || t == QType::MXFP4) ? 8 : 16;
     e.dispatch_threads(cols / epl, rows, 1, 64, 1);
     e.barrier();
     e.set_pipeline("q_mm_f16_64x128");
@@ -319,6 +323,10 @@ const char* moe_routed_name(QType r) {
     case QType::IQ1_M: return "iq1_m";
     case QType::IQ2_XXS: return "iq2_xxs";
     case QType::IQ2_XS: return "iq2_xs";
+    case QType::Q2_K: return "q2_k";
+    case QType::Q3_K: return "q3_k";
+    case QType::Q4_K: return "q4_k";
+    case QType::MXFP4: return "mxfp4";
     default: return nullptr;
   }
 }
@@ -574,8 +582,11 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
     const int ks = (int)env_gu_ks;
     args.ksplit = ks;
     const int ti = (int)a.t_gate_up;
-    const bool gu_dedup = gu_dedup_env >= 0 ? (gu_dedup_env != 0)
-                                            : ((a.t_gate_up == QType::IQ1_S || a.t_gate_up == QType::IQ2_XXS) && n >= 2);
+    const bool gu_dedup = gu_dedup_env >= 0
+        ? (gu_dedup_env != 0)
+        : ((a.t_gate_up == QType::IQ1_S || a.t_gate_up == QType::IQ2_XXS ||
+            a.t_gate_up == QType::Q3_K || a.t_gate_up == QType::Q4_K ||
+            a.t_gate_up == QType::MXFP4) && n >= 2);
     if (gu_dedup) {
       // Dispatch A: nu==1 fast path (NR=2, rsg=4 -> 8 rows/TG)
       const int nr1 = 2, rsg1 = 4, rpt1 = nr1 * rsg1;
@@ -724,7 +735,9 @@ const char* mm_moe_name(QType t) {
   switch (t) {
     case QType::IQ1_S: return "iq1_s"; case QType::IQ1_M: return "iq1_m";
     case QType::IQ2_XXS: return "iq2_xxs"; case QType::IQ2_XS: return "iq2_xs";
+    case QType::Q2_K: return "q2_k"; case QType::Q3_K: return "q3_k"; case QType::Q4_K: return "q4_k";
     case QType::Q5_K: return "q5_k"; case QType::Q6_K: return "q6_k"; case QType::Q8_0: return "q8_0";
+    case QType::MXFP4: return "mxfp4";
     default: return nullptr;
   }
 }
@@ -818,7 +831,7 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
     uint32_t d[4] = {(uint32_t)r, (uint32_t)c, (uint32_t)row_bytes(t, c), 0};
     e.set_pipeline((std::string("q_deq_f16_") + kname(t)).c_str());
     e.set_buffer(0, W); e.set_buffer(1, s_w16.sub(dst_off, (size_t)r * c * 2)); e.set_bytes(2, d, 16);
-    e.dispatch_threads(c / (t == QType::Q8_0 ? 8 : 16), r, 1, 64, 1);
+    e.dispatch_threads(c / ((t == QType::Q8_0 || t == QType::MXFP4) ? 8 : 16), r, 1, 64, 1);
   };
   const Buffer b_ptrs = s_hdr;
   const Buffer b_offs = a.scratch.sub(24 * (ne + 1), 4 * (ne + 2));

@@ -148,6 +148,38 @@ static void fill(Enc& e, const Buffer& y, size_t nfloats, float v = 0.f) {
   e.dispatch_threads(n4, 1, 1, 256);
 }
 
+void normalize_idx_k_bf16(QType src_type, const void* src_bytes, uint16_t* dst) {
+  auto f32_to_bf16 = [](float f) -> uint16_t {
+    uint32_t u = 0; memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) <= 0x7F800000u) u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+  };
+  constexpr size_t n_el = 128ull * 512ull;
+  const uint8_t* src = (const uint8_t*)src_bytes;
+  if (src_type == QType::BF16) {
+    memcpy(dst, src, n_el * 2);
+  } else if (src_type == QType::Q8_0) {
+    for (int r = 0; r < 128; r++) {
+      for (int b = 0; b < 512 / 32; b++) {
+        const uint8_t* blk = src + ((size_t)r * (512 / 32) + (size_t)b) * 34;
+        __fp16 dh; memcpy(&dh, blk, 2);
+        const float sc = (float)dh;
+        const int8_t* qs = (const int8_t*)(blk + 2);
+        for (int i = 0; i < 32; i++) dst[(size_t)r * 512 + (size_t)b * 32 + (size_t)i] = f32_to_bf16(sc * (float)qs[i]);
+      }
+    }
+  } else if (src_type == QType::F32) {
+    const float* fs = (const float*)src;
+    for (size_t i = 0; i < n_el; i++) dst[i] = f32_to_bf16(fs[i]);
+  } else if (src_type == QType::F16) {
+    const __fp16* hs = (const __fp16*)src;
+    for (size_t i = 0; i < n_el; i++) dst[i] = f32_to_bf16((float)hs[i]);
+  } else {
+    fprintf(stderr, "macseek: unsupported indexer.attn_k type %s\n", q::type_name(src_type));
+    abort();
+  }
+}
+
 // y[n][rows] = x[n][cols] . W^T  (picks decode / small-n / prefill kernel)
 static int mvn_max() { static const int v = (int)env_int("MACSEEK_MATVEC_N_MAX", 16); return v; }   // small-n path
 static void linear(Enc& e, const W& w, const Buffer& x, const Buffer& y, int n, bool acc = false) {
@@ -190,6 +222,30 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   }
   P.out_norm = wt(*w_, "output_norm.weight");
   P.head = wt(*w_, "output.weight");
+  {  // attn_kv.metal reads indexer.attn_k as raw BF16 [128][512]; dequantize Q8_0 / F16 / F32 GGUF tensors once at load
+    int need = 0;
+    for (int l = 0; l < cfg_.n_layers; l++)
+      if (P.L[l].idx_k && P.L[l].idx_k.t != QType::BF16) need++;
+    if (need > 0) {
+      const size_t n_el = 128ull * 512ull;
+      Buffer all = d.alloc(n_el * 2 * (size_t)need, "idx_k_bf16");
+      int slot = 0;
+      for (int l = 0; l < cfg_.n_layers; l++) {
+        W& ik = P.L[l].idx_k;
+        if (!ik || ik.t == QType::BF16) continue;
+        if (ik.rows != 128 || ik.cols != 512) {
+          fprintf(stderr, "macseek: unexpected indexer.attn_k shape [%d, %d]\n", ik.rows, ik.cols);
+          abort();
+        }
+        uint16_t* dst = (uint16_t*)all.cpu() + (size_t)slot * n_el;
+        normalize_idx_k_bf16(ik.t, ik.b.cpu(), dst);
+        ik.b = all.sub((size_t)slot * n_el * 2, n_el * 2);
+        ik.t = QType::BF16;
+        slot++;
+      }
+      if (p_->weights_resident) d.add_resident({all});
+    }
+  }
   {  // Bit-exact BF16 router weights (halves 315 MB/tok DRAM reads when low 16 bits of every F32 weight are 0)
     const size_t n_el = 384ull * 5120ull;
     bool all_bf16 = !getenv("MACSEEK_ROUTER_BF16") || atoi(getenv("MACSEEK_ROUTER_BF16")) != 0;
