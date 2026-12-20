@@ -8,6 +8,7 @@
 // definitions without a "function" wrapper, add_generation_prompt=false.
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "tok/json.hpp"
 
@@ -23,14 +24,16 @@ struct Options {
 
 // Render `messages` (OpenAI-style array). `tools` / `response_format` (top-level, may be null) are attached to the
 // leading system message. Throws nothing; returns false and sets *err on invalid input.
+// `images_out` (optional) receives every image / image_url JSON block in exact placeholder order.
 bool format(const json::Value& messages, const json::Value& tools, const json::Value& response_format,
-            const Options& opt, std::string& out, std::string* err = nullptr);
+            const Options& opt, std::string& out, std::string* err = nullptr,
+            std::vector<json::Value>* images_out = nullptr);
 
 // Same as format() but takes an OpenAI chat-completions request body. Recognised extensions (top level or inside
 // "chat_template_kwargs"): thinking_mode, enable_thinking, thinking (bool), reasoning_effort, drop_thinking,
 // add_generation_prompt. `resolved` (optional) receives the options used.
 bool format_request(const json::Value& body, std::string& out, std::string* err = nullptr,
-                    Options* resolved = nullptr);
+                    Options* resolved = nullptr, std::vector<json::Value>* images_out = nullptr);
 
 // Budget for a reasoning_effort value (returns -1 if invalid).
 int effort_budget(const json::Value& effort);

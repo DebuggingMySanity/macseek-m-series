@@ -21,9 +21,24 @@
 #include <thread>
 #include <vector>
 
+#include "tok/json.hpp"
 #include "tok/tokenizer.hpp"
 
+namespace ms::ds41 {
+class VisionEncoder;
+struct VlSpan;
+}  // namespace ms::ds41
+
 namespace ms::server {
+
+struct ImageAttachment {
+  uint64_t hash_lo = 0, hash_hi = 0;
+  int start = 0;                // token offset in expanded prompt
+  int n_tokens = 0;             // image span length in expanded prompt
+  const float* embeds = nullptr;
+  size_t embeds_len = 0;        // valid float count at `embeds`
+  std::shared_ptr<const void> owner;
+};
 
 struct GenParams {
   int max_tokens = 1024;
@@ -39,6 +54,7 @@ struct GenParams {
   uint64_t seed = 0;
   bool ignore_eos = false;
   std::vector<std::pair<int32_t, float>> logit_bias;
+  std::vector<ImageAttachment> images;
 };
 
 // Timings of the last generate() call (llama.cpp-style "timings" object in responses).
@@ -62,6 +78,18 @@ class Backend {
   // an EOG token, Length when p.max_tokens tokens were produced.
   virtual Finish generate(const std::vector<int32_t>& prompt, const GenParams& p,
                           const std::function<bool(int32_t)>& emit) = 0;
+  // Encode image blocks and expand <｜deepseek_image｜> placeholders in `raw_ids` into `expanded_ids` + `out_atts`.
+  virtual bool prepare_images(const std::vector<json::Value>& image_blocks,
+                              const std::vector<int32_t>& raw_ids,
+                              std::vector<int32_t>& expanded_ids,
+                              std::vector<ImageAttachment>& out_atts,
+                              std::string* err,
+                              int* http_status = nullptr) {
+    if (image_blocks.empty()) { expanded_ids = raw_ids; out_atts.clear(); return true; }
+    if (http_status) *http_status = 400;
+    if (err) *err = "vision projector (mmproj) is not loaded on this backend";
+    return false;
+  }
   virtual GenStats last_stats() const { return {}; }
   // live engine state for GET /v1/stats (JSON object text); "{}" if none
   virtual std::string status_json() const { return "{}"; }
@@ -133,5 +161,19 @@ class Server {
 // Low-level helpers (exposed for tests).
 bool read_request(int fd, std::string& buf, HttpRequest& rq, size_t max_body, std::string* err);
 bool send_all(int fd, const void* p, size_t n);
+
+// Multimodal request preparation & bounds-checked span slicing (shared by ModelBackend and tests).
+bool prepare_multimodal_images(const ds41::VisionEncoder* ve, int model_dim,
+                               const std::vector<json::Value>& image_blocks,
+                               const std::vector<int32_t>& raw_ids,
+                               std::vector<int32_t>& expanded_ids,
+                               std::vector<ImageAttachment>& out_atts,
+                               std::string* err,
+                               int* http_status = nullptr);
+
+bool slice_image_attachments(const std::vector<ImageAttachment>& images,
+                             int seg_off, int seg_len, int model_dim,
+                             std::vector<ds41::VlSpan>& out_spans,
+                             std::string* err = nullptr);
 
 }  // namespace ms::server

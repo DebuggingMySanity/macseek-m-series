@@ -65,6 +65,16 @@ static bool is_prefix(const std::vector<int32_t>& a, const std::vector<int32_t>&
   return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
 }
 
+bool ModelBackend::prepare_images(const std::vector<json::Value>& image_blocks,
+                                  const std::vector<int32_t>& raw_ids,
+                                  std::vector<int32_t>& expanded_ids,
+                                  std::vector<server::ImageAttachment>& out_atts,
+                                  std::string* err,
+                                  int* http_status) {
+  return server::prepare_multimodal_images(m_->vision(), m_->config().dim, image_blocks, raw_ids, expanded_ids,
+                                           out_atts, err, http_status);
+}
+
 int32_t ModelBackend::sample(std::vector<float>& lg, const GenParams& p, const std::vector<int32_t>& gen) {
   const int V = (int)lg.size();
   for (auto& [id, b] : p.logit_bias) if (id >= 0 && id < V) lg[id] += b;
@@ -145,19 +155,58 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     return Finish::Error;
   }
   if (p.has_seed) rng_.seed(p.seed);
+  auto prefix_imgs_match = [&](size_t plen, const std::vector<ImgMeta>& prev) -> bool {
+    for (const auto& cur : p.images) {
+      if ((size_t)cur.start < plen && plen < (size_t)(cur.start + cur.n_tokens)) return false;
+    }
+    size_t k = 0;
+    for (const auto& cur : p.images) {
+      if ((size_t)cur.start >= plen) break;
+      if (k >= prev.size()) return false;
+      const auto& om = prev[k++];
+      if (om.start != cur.start || om.n_tokens != cur.n_tokens || om.lo != cur.hash_lo || om.hi != cur.hash_hi)
+        return false;
+    }
+    if (k < prev.size() && (size_t)prev[k].start < plen) return false;
+    return true;
+  };
+  auto to_img_meta = [&](size_t limit) {
+    std::vector<ImgMeta> out;
+    for (const auto& cur : p.images) {
+      if ((size_t)(cur.start + cur.n_tokens) <= limit)
+        out.push_back(ImgMeta{cur.start, cur.n_tokens, cur.hash_lo, cur.hash_hi});
+    }
+    return out;
+  };
+  auto slice_vl = [&](int seg_off, int seg_len, std::vector<ds41::VlSpan>& sp) -> bool {
+    std::string vl_err;
+    if (!server::slice_image_attachments(p.images, seg_off, seg_len, m_->config().dim, sp, &vl_err)) {
+      fprintf(stderr, "serve: %s\n", vl_err.c_str());
+      return false;
+    }
+    return true;
+  };
+
   // reuse the longest cached prefix: the live state (previous prompt + reply) or the snapshot taken right after the
   // previous prompt's prefill (chat templates drop earlier reasoning, so the live state often diverges)
-  size_t live = is_prefix(hist_, prompt) && hist_.size() < prompt.size() ? hist_.size() : 0;
-  size_t sn = snap_ && is_prefix(snap_toks_, prompt) && snap_toks_.size() < prompt.size() ? snap_toks_.size() : 0;
+  size_t live = (is_prefix(hist_, prompt) && hist_.size() < prompt.size() && prefix_imgs_match(hist_.size(), hist_imgs_))
+                    ? hist_.size()
+                    : 0;
+  size_t sn = (snap_ && is_prefix(snap_toks_, prompt) && snap_toks_.size() < prompt.size() &&
+               prefix_imgs_match(snap_toks_.size(), snap_imgs_))
+                  ? snap_toks_.size()
+                  : 0;
   size_t cached = 0;
   if (live > 0 && live >= sn) {
     cached = live;
   } else if (sn > 0 && m_->restore(*snap_)) {
     hist_ = snap_toks_;
+    hist_imgs_ = snap_imgs_;
     cached = sn;
   } else {
     m_->reset();
     hist_.clear();
+    hist_imgs_.clear();
   }
   const int V = m_->config().vocab;
   const bool need_cpu_logits = !p.logit_bias.empty() || p.ignore_eos ||
@@ -195,19 +244,25 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   ds41::TopKOut tk_out;
   int32_t first_tok = -1;
   const int gpu_k = p.top_k > 0 ? std::min(p.top_k, 64) : 64;
-  auto run_tail_prefill = [&](const int32_t* ptr, int len) {
+  auto run_tail_prefill = [&](int seg_off, int len) -> bool {
+    const int32_t* ptr = prompt.data() + seg_off;
+    std::vector<ds41::VlSpan> vsp;
+    if (!slice_vl(seg_off, len, vsp)) return false;
+    const ds41::VlSpan* vp = vsp.empty() ? nullptr : vsp.data();
+    const int vn = (int)vsp.size();
     if (need_cpu_logits) {
-      m_->prefill(ptr, len, nullptr, lg.data());
+      m_->prefill(ptr, len, nullptr, lg.data(), vp, vn);
     } else if (gpu_topk) {
-      m_->prefill_topk(ptr, len, gpu_k, (float)p.temperature, tk_out);
+      m_->prefill_topk(ptr, len, gpu_k, (float)p.temperature, tk_out, vp, vn);
       first_tok = sample_from_topk(tk_out);
     } else if (gpu_gumbel) {
       // Prefill runs greedy on the final step; sample temperature-only via topk(64) or greedy if T<=0.
-      m_->prefill_topk(ptr, len, 64, (float)p.temperature, tk_out);
+      m_->prefill_topk(ptr, len, 64, (float)p.temperature, tk_out, vp, vn);
       first_tok = sample_from_topk(tk_out);
     } else {
-      first_tok = m_->prefill(ptr, len);
+      first_tok = m_->prefill(ptr, len, nullptr, nullptr, vp, vn);
     }
+    return true;
   };
 
   Timer tp;
@@ -218,16 +273,21 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   if (assistant_id_ >= 0)
     for (size_t i = prompt.size(); i-- > 0;) if (prompt[i] == assistant_id_) { cut = i + 1; break; }
   if (cut > cached && cut < prompt.size()) {
-    m_->prefill(prompt.data() + cached, (int)(cut - cached));
+    std::vector<ds41::VlSpan> vsp;
+    if (!slice_vl((int)cached, (int)(cut - cached), vsp)) { set_phase("idle"); return Finish::Error; }
+    m_->prefill(prompt.data() + cached, (int)(cut - cached), nullptr, nullptr,
+                vsp.empty() ? nullptr : vsp.data(), (int)vsp.size());
     snap_ = m_->snapshot();
     snap_toks_.assign(prompt.begin(), prompt.begin() + cut);
-    run_tail_prefill(prompt.data() + cut, (int)(prompt.size() - cut));
+    snap_imgs_ = to_img_meta(cut);
+    if (!run_tail_prefill((int)cut, (int)(prompt.size() - cut))) { set_phase("idle"); return Finish::Error; }
   } else {
-    run_tail_prefill(prompt.data() + cached, (int)(prompt.size() - cached));
-    if (cut == 0) { snap_ = m_->snapshot(); snap_toks_ = prompt; }
+    if (!run_tail_prefill((int)cached, (int)(prompt.size() - cached))) { set_phase("idle"); return Finish::Error; }
+    if (cut == 0) { snap_ = m_->snapshot(); snap_toks_ = prompt; snap_imgs_ = to_img_meta(prompt.size()); }
   }
   const double pf_ms = tp.ms();
   hist_ = prompt;
+  hist_imgs_ = to_img_meta(prompt.size());
   {
     std::lock_guard<std::mutex> g(smu_);
     last_.cached_n = (int)cached;

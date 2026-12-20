@@ -10,6 +10,7 @@
 #include "core/metal.hpp"
 #include "kernels/quant_types.hpp"
 #include "model/config.hpp"
+#include "model/vision.hpp"
 
 namespace ms {
 class Gguf; class Weights; class TokenEmbd; class ExpertCache; class EngramFetcher; struct EngramHashParams; class EngramHasher;
@@ -19,6 +20,7 @@ namespace ms::ds41 {
 
 struct ModelOptions {
   std::string model_path;      // any split; "" = Gguf::default_model_path()
+  std::string mmproj_path;     // optional vision projector GGUF; "" = auto-discover mmproj*.gguf next to model_path
   double arena_gb = 0;         // expert arena; 0 = auto (memguard, <= 40 GiB). env MACSEEK_ARENA_GB
   int max_chunk = 4096;        // prefill chunk (<= attn max_chunk)
   int max_logits_rows = 1024;  // rows of full logits a prefill call may return
@@ -59,19 +61,37 @@ struct TopKOut {
   int k = 0;
 };
 
+// Image-span embedding override inside a prefill token array [0..n): positions [start .. start+len) carry
+// kImageTokenId (129264) in `toks` and take `embeds` ([len * model_dim] F32), engram kDead/gate=0, and bias_vl routing.
+struct VlSpan {
+  int start = 0;
+  int len = 0;
+  const float* embeds = nullptr;
+  size_t embeds_len = 0;  // valid float count at `embeds` (must cover (size_t)len * model_dim)
+};
+
+// Verify that every VlSpan has non-null embeddings and sufficient `embeds_len` for `model_dim` before copying.
+bool validate_vl_spans(const VlSpan* vl_spans, int n_vl_spans, int chunk_offset, int chunk_n, int model_dim,
+                       std::string* err = nullptr);
+
 class Model {
  public:
   explicit Model(const ModelOptions& o = ModelOptions::from_env());
   ~Model();
   const Config& config() const { return cfg_; }
+  const VisionEncoder* vision() const { return vision_.get(); }
+  VisionEncoder* vision() { return vision_.get(); }
+  bool attach_vision(std::unique_ptr<VisionEncoder> ve, std::string* err = nullptr);
   int pos() const { return pos_; }
   void reset();
 
   // Append n tokens. logits_all: [n][vocab] F32 for every position (n <= max_logits_rows) or nullptr.
   // logits_last: [vocab] for the last position or nullptr. Returns the greedy next token after the last position.
-  int32_t prefill(const int32_t* toks, int n, float* logits_all = nullptr, float* logits_last = nullptr);
+  int32_t prefill(const int32_t* toks, int n, float* logits_all = nullptr, float* logits_last = nullptr,
+                  const VlSpan* vl_spans = nullptr, int n_vl_spans = 0);
   // Same, but runs GPU top-k (k <= 64) + exact full-vocab logsumexp on the last position instead of copying logits.
-  int32_t prefill_topk(const int32_t* toks, int n, int k, float temperature, TopKOut& out);
+  int32_t prefill_topk(const int32_t* toks, int n, int k, float temperature, TopKOut& out,
+                       const VlSpan* vl_spans = nullptr, int n_vl_spans = 0);
   // Append one token; returns the greedy (temperature 0) or sampled next token. logits: [vocab] or nullptr.
   int32_t decode(int32_t tok, float* logits = nullptr, float temperature = 0.f, uint64_t seed = 0);
   // Same, returning GPU top-k (k <= 64) + exact full-vocab logsumexp (516 B copy vs 517 KB).
@@ -115,7 +135,8 @@ class Model {
   long pinned_ = 0;
   std::function<void(int, int)> progress_;   // experts pinned by a multi-chunk prefill (released at the next decode)
   int32_t forward(const int32_t* toks, int n, float* logits_all, float* logits_last, float temperature, uint64_t seed,
-                  TopKOut* topk_out = nullptr, int topk_k = 0);
+                  TopKOut* topk_out = nullptr, int topk_k = 0,
+                  const VlSpan* vl_spans = nullptr, int n_vl_spans = 0, int chunk_offset = 0);
   std::unique_ptr<Gguf> g_;
   std::unique_ptr<Weights> w_;
   std::unique_ptr<TokenEmbd> te_;
@@ -123,6 +144,7 @@ class Model {
   std::unique_ptr<EngramFetcher> ef_;
   std::unique_ptr<EngramHashParams> ehp_;
   std::unique_ptr<EngramHasher> hasher_;
+  std::unique_ptr<VisionEncoder> vision_;
 };
 
 // Convert a [128, 512] indexer.attn_k tensor from Q8_0 / F16 / F32 / BF16 into raw BF16 [128][512] for attn_kv.metal.
