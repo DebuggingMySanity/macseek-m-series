@@ -87,6 +87,7 @@ void encode_router_fused(Enc& e, Buffer x, Buffer W, Buffer bias, Buffer ids, Bu
 void encode_router_fused_n(Enc& e, Buffer x, Buffer W, Buffer bias, Buffer ids, Buffer w, int n, const Scratch& s, bool bf16 = false);
 // From precomputed logits [n][384] (any n).
 void encode_router_topk(Enc& e, Buffer logits, Buffer bias, Buffer ids, Buffer w, int n);
+void encode_router_topk_vl(Enc& e, Buffer logits, Buffer bias, Buffer bias_vl, Buffer vl_mask, Buffer ids, Buffer w, int n);
 // Prefill grouped-GEMM routing tables, deterministic: entries (t,k) = t*6+k sorted by expert, then entry index.
 struct RouteLists {
   Buffer counts;      // u32 [384]
@@ -103,7 +104,8 @@ void encode_route_lists(Enc& e, Buffer ids, Buffer w, int n, const RouteLists& L
 // ---------------- engram ----------------
 // h [n][4][5120] += gate_j * value, kv [n][25600] = engram_kv output (key [4][5120] then value [5120]),
 // w = engram_gate [4][5120] (the q_weight*k_weight product). gate_out [n][4] optional (else scratch).
-void encode_engram_gate(Enc& e, Buffer h, Buffer kv, Buffer w, int n, const Scratch& s, Buffer gate_out = {});
+// vl_mask [n] uchar optional: non-zero shuts the gate on image-span tokens.
+void encode_engram_gate(Enc& e, Buffer h, Buffer kv, Buffer w, int n, const Scratch& s, Buffer gate_out = {}, Buffer vl_mask = {});
 // Engram table rows (256 values/row, ggml_type IQ4_NL=20 / Q3_K=11 / Q2_K=10) -> F32 [n_rows][256].
 void encode_engram_rows(Enc& e, int gtype, Buffer src, uint32_t row_stride, Buffer dst, int n_rows);
 // IQ4_NL rows (144 B, 256 values) -> F32 [n_rows][256]; src rows row_stride bytes apart (even).
@@ -114,6 +116,8 @@ void encode_iq4nl_rows(Enc& e, Buffer src, uint32_t row_stride, Buffer dst, int 
 void encode_embed(Enc& e, int gtype, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies = 4);
 // Q6_K rows of token_embd (4200 B each, row_stride bytes apart) -> h [n][copies][5120] (copies = 4: hc expand).
 void encode_embed_q6k(Enc& e, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies = 4);
+// Overwrite image-span token positions vl_pos[0..n_vl) in h [n][copies][5120] with vl_emb [n_vl][5120].
+void encode_vl_embed(Enc& e, Buffer h, Buffer vl_emb, Buffer vl_pos, int n_vl, int copies = 4);
 
 // ---------------- sampling / logits ----------------
 // argmax per row (ties -> lowest index), single dispatch. temperature > 0: Gumbel-max sampling of

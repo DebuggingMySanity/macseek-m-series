@@ -234,16 +234,17 @@ void sort_tool_results(std::vector<Value>& msgs) {
   }
 }
 
-Value process_image_blocks(const Value& blocks) {
+Value process_image_blocks(const Value& blocks, std::vector<Value>* imgs_out) {
   Value out = Value::array();
   for (const Value& b : blocks.arr()) {
     if (!b.is_object()) { out.push_back(b); continue; }
     std::string type = str_of(b["type"]);
     if (type == "image" || type == "image_url") {
+      if (imgs_out) imgs_out->push_back(b);
       out.push_back(text_block(kImage));
     } else if (type == "tool_result" && b["content"].is_array()) {
       Value nb = b;
-      nb.set("content", process_image_blocks(b["content"]));
+      nb.set("content", process_image_blocks(b["content"], imgs_out));
       out.push_back(std::move(nb));
     } else if (type == "text") {
       if (contains(str_of(b["text"]), kImage))
@@ -263,7 +264,8 @@ void validate_no_image_tokens(const Value& m) {
     if (m[k].is_string() && contains(m[k].str(), kImage)) throw Err("reasoning_content contains image special token");
 }
 
-void process_image_messages(std::vector<Value>& msgs) {
+void process_image_messages(std::vector<Value>& msgs, std::vector<Value>* imgs_out) {
+  if (imgs_out) imgs_out->clear();
   for (Value& m : msgs) {
     validate_no_image_tokens(m);
     if (m["content"].is_array() && !m.has("content_blocks")) {
@@ -271,7 +273,7 @@ void process_image_messages(std::vector<Value>& msgs) {
       m.erase("content");
     }
     if (m["content_blocks"].truthy()) {
-      m.set("content_blocks", process_image_blocks(m["content_blocks"]));
+      m.set("content_blocks", process_image_blocks(m["content_blocks"], imgs_out));
       if (!m["content"].is_string()) {
         std::vector<std::string> texts;
         for (const Value& b : m["content_blocks"].arr())
@@ -456,7 +458,7 @@ int effort_budget(const Value& e) {
 }
 
 bool format(const Value& messages, const Value& tools, const Value& response_format, const Options& opt,
-            std::string& out, std::string* err) {
+            std::string& out, std::string* err, std::vector<Value>* images_out) {
   try {
     if (!messages.is_array()) throw Err("messages must be an array");
     if (opt.thinking_mode != "thinking" && opt.thinking_mode != "chat")
@@ -482,7 +484,7 @@ bool format(const Value& messages, const Value& tools, const Value& response_for
         msgs[0].set("response_format", response_format);
     }
     sort_tool_results(msgs);
-    process_image_messages(msgs);
+    process_image_messages(msgs, images_out);
 
     out.clear();
     if (opt.add_bos) out += kBos;
@@ -499,7 +501,8 @@ bool format(const Value& messages, const Value& tools, const Value& response_for
   }
 }
 
-bool format_request(const Value& body, std::string& out, std::string* err, Options* resolved) {
+bool format_request(const Value& body, std::string& out, std::string* err, Options* resolved,
+                    std::vector<Value>* images_out) {
   Options opt;
   const Value& kw = body["chat_template_kwargs"];
   auto get = [&](const char* k) -> const Value& {
@@ -517,7 +520,7 @@ bool format_request(const Value& body, std::string& out, std::string* err, Optio
   if (get("drop_thinking").is_bool()) opt.drop_thinking = get("drop_thinking").as_bool();
   if (get("add_generation_prompt").is_bool()) opt.add_generation_prompt = get("add_generation_prompt").as_bool();
   if (resolved) *resolved = opt;
-  return format(body["messages"], body["tools"], body["response_format"], opt, out, err);
+  return format(body["messages"], body["tools"], body["response_format"], opt, out, err, images_out);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

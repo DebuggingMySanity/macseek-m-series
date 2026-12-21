@@ -29,6 +29,7 @@ using q::QType;
 ModelOptions ModelOptions::from_env() {
   ModelOptions o;
   o.model_path = env_str("MACSEEK_MODEL", "");
+  o.mmproj_path = env_str("MACSEEK_MMPROJ", "");
   o.arena_gb = env_f("MACSEEK_ARENA_GB", 0);
   o.max_chunk = (int)env_int("MACSEEK_CHUNK", 4096);
   o.actq_out = env_int("MACSEEK_ACTQ_OUT", env_int("MACSEEK_ACTQ", 0)) != 0;
@@ -50,6 +51,7 @@ struct Model::Impl {
   Buffer h, x, sub, mixA, mixF, mix_ident, qa, qrn, q, kv, ckv, cgate, iq, iw, aout, aout16, otmp, oa, rlog, rids, rw;
   Buffer pf_ws, dec_edeq, dec_ekv, dec_oa;
   Buffer embrows, erow, edeq, ekv, logits, amax_i, amax_v, topk_v, topk_i, topk_lse, moe_dec_scratch;
+  Buffer vl_mask, vl_pos, vl_emb;
   Buffer moe_scr[2], route_dev[2];
   bool moe_scr_owned[2] = {false, false};
   Buffer pids, pw;                   // (unused)
@@ -214,7 +216,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     L.c_kv = g("attn_compressor_kv.weight"); L.c_gate = g("attn_compressor_gate.weight"); L.c_norm = g("attn_compressor_norm.weight");
     L.idx_qb = g("indexer.attn_q_b.weight"); L.idx_proj = g("indexer.proj.weight");
     L.idx_k = g("indexer.attn_k.weight"); L.idx_knorm = g("indexer.k_norm.weight");
-    L.gate_inp = g("ffn_gate_inp.weight"); L.bias = g("exp_probs_b.bias");
+    L.gate_inp = g("ffn_gate_inp.weight"); L.bias = g("exp_probs_b.bias"); L.bias_vl = g("exp_probs_b_vl.bias");
     L.sh_gate = g("ffn_gate_shexp.weight"); L.sh_up = g("ffn_up_shexp.weight"); L.sh_down = g("ffn_down_shexp.weight");
     L.hc_attn_fn = g("hc_attn_fn.weight"); L.hc_attn_scale = g("hc_attn_scale.weight"); L.hc_attn_base = g("hc_attn_base.weight");
     L.hc_ffn_fn = g("hc_ffn_fn.weight"); L.hc_ffn_scale = g("hc_ffn_scale.weight"); L.hc_ffn_base = g("hc_ffn_base.weight");
@@ -387,6 +389,21 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     P.route_dev[i] = AS((size_t)total * 4 * 3 + 4096, "route");
   }
 
+  // optional vision tower (mmproj*.gguf): load BEFORE sizing the expert arena so memguard accounts for its ~1.1 GiB
+  {
+    const std::string mpath = g_->path(0);
+    std::string use_vp = o.mmproj_path.empty() ? find_mmproj_path(mpath) : o.mmproj_path;
+    if (use_vp == "none" || use_vp == "0" || use_vp == "off" || use_vp == "false") use_vp.clear();
+    if (!use_vp.empty()) {
+      std::string verr;
+      auto cand = VisionEncoder::load(use_vp, &verr, o.verbose);
+      if (!attach_vision_projector(vision_, std::move(cand), cfg_.dim, &verr) && o.verbose)
+        fprintf(stderr, "macseek: warning: vision load failed (%s)\n", verr.c_str());
+    }
+  }
+  P.vl_mask = A(n, "vl_mask");
+  P.vl_pos = A(n * 4, "vl_pos");
+
   // expert cache last: it takes what is left (unified GPU budget up to 60 GiB on 64 GiB M5 Pro)
   ExpertLayout layout = ExpertLayout::from_gguf(*g_);
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
@@ -425,6 +442,50 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   }
 }
 
+bool validate_vl_spans(const VlSpan* vl_spans, int n_vl_spans, int chunk_offset, int chunk_n, int model_dim,
+                       std::string* err) {
+  if (n_vl_spans == 0) return true;
+  if (!vl_spans || n_vl_spans < 0) {
+    if (err) *err = "null or negative vl_spans";
+    return false;
+  }
+  if (model_dim <= 0 || chunk_n < 0 || chunk_offset < 0) {
+    if (err) *err = "invalid model_dim or chunk bounds for vl_spans";
+    return false;
+  }
+  const size_t dim = (size_t)model_dim;
+  int prev_end = 0;
+  for (int s = 0; s < n_vl_spans; s++) {
+    const VlSpan& sp = vl_spans[s];
+    if (sp.start < 0 || sp.len < 0) {
+      if (err) *err = "negative start or length in VlSpan";
+      return false;
+    }
+    if (s > 0 && sp.start < prev_end) {
+      if (err) *err = "overlapping or unsorted VlSpan entries";
+      return false;
+    }
+    prev_end = sp.start + sp.len;
+    if (sp.len == 0) continue;
+    if (!sp.embeds) {
+      if (err) *err = "null embedding buffer in non-empty VlSpan";
+      return false;
+    }
+    if ((size_t)sp.len > sp.embeds_len / dim) {
+      if (err) {
+        *err = "image embedding buffer length (" + std::to_string(sp.embeds_len) +
+               " floats) is smaller than required (" + std::to_string((size_t)sp.len * dim) + " floats)";
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+bool Model::attach_vision(std::unique_ptr<VisionEncoder> ve, std::string* err) {
+  return attach_vision_projector(vision_, std::move(ve), cfg_.dim, err);
+}
+
 void Model::reset() {
   p_->pre.clear();
   p_->pred_adapt.reset();
@@ -433,14 +494,16 @@ void Model::reset() {
   pos_ = 0;
 }
 
-int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* logits_last) {
+int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* logits_last,
+                       const VlSpan* vl_spans, int n_vl_spans) {
   int32_t next = -1;
   for (int i = 0; i < n; i += o_.max_chunk) {
     int m = std::min(o_.max_chunk, n - i);
     bool last = i + m == n;
-    next_toks_ = last ? nullptr : toks + i + m;
-    next_n_ = last ? 0 : std::min(o_.max_chunk, n - i - m);
-    next = forward(toks + i, m, logits_all ? logits_all + (size_t)i * cfg_.vocab : nullptr, last ? logits_last : nullptr, 0.f, 0);
+    next_toks_ = (last || n_vl_spans > 0) ? nullptr : toks + i + m;
+    next_n_ = (last || n_vl_spans > 0) ? 0 : std::min(o_.max_chunk, n - i - m);
+    next = forward(toks + i, m, logits_all ? logits_all + (size_t)i * cfg_.vocab : nullptr, last ? logits_last : nullptr,
+                   0.f, 0, nullptr, 0, vl_spans, n_vl_spans, i);
     // Scan-resistant expert cache across chunks (MACSEEK_PF_PIN=1): pin hot resident experts per class, scaled by
     // the number of layers in each class so multi-class models (e.g. 1214's 8 quant combos) pin in every class.
     static const bool pf_pin = env_int("MACSEEK_PF_PIN", 1) != 0;
@@ -458,14 +521,16 @@ int32_t Model::prefill(const int32_t* toks, int n, float* logits_all, float* log
   return next;
 }
 
-int32_t Model::prefill_topk(const int32_t* toks, int n, int k, float temperature, TopKOut& out) {
+int32_t Model::prefill_topk(const int32_t* toks, int n, int k, float temperature, TopKOut& out,
+                            const VlSpan* vl_spans, int n_vl_spans) {
   int32_t next = -1;
   for (int i = 0; i < n; i += o_.max_chunk) {
     int m = std::min(o_.max_chunk, n - i);
     bool last = i + m == n;
-    next_toks_ = last ? nullptr : toks + i + m;
-    next_n_ = last ? 0 : std::min(o_.max_chunk, n - i - m);
-    next = forward(toks + i, m, nullptr, nullptr, temperature, 0, last ? &out : nullptr, last ? k : 0);
+    next_toks_ = (last || n_vl_spans > 0) ? nullptr : toks + i + m;
+    next_n_ = (last || n_vl_spans > 0) ? 0 : std::min(o_.max_chunk, n - i - m);
+    next = forward(toks + i, m, nullptr, nullptr, temperature, 0, last ? &out : nullptr, last ? k : 0,
+                   vl_spans, n_vl_spans, i);
     static const bool pf_pin = env_int("MACSEEK_PF_PIN", 1) != 0;
     static const bool pf_pin_bal = env_int("MACSEEK_PF_PIN_BALANCED", 1) != 0;
     static const bool pf_pin_flat = getenv("MACSEEK_PF_PIN_FREE") != nullptr;
@@ -493,7 +558,8 @@ int32_t Model::decode_topk(int32_t tok, int k, float temperature, TopKOut& out) 
 
 // ------------------------------------------------------------------------------------------------------------------
 int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* logits_last, float temperature, uint64_t seed,
-                       TopKOut* topk_out, int topk_k) {
+                       TopKOut* topk_out, int topk_k,
+                       const VlSpan* vl_spans, int n_vl_spans, int chunk_offset) {
   auto& P = *p_;
   Timer tt;
   const int start = pos_;
@@ -511,15 +577,65 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   const int emb_type = (int)te_->type();
   const int eng_type = (int)ef_->type();
 
+  // ---- Optional VL image-span intersection with this chunk [chunk_offset .. chunk_offset + n) ----
+  int n_vl_chunk = 0;
+  std::vector<uint8_t> eng_mask_u8;  // 1 = text, 0 = image token (DEAD for EngramHasher)
+  if (vl_spans && n_vl_spans > 0) {
+    std::string vl_err;
+    if (!validate_vl_spans(vl_spans, n_vl_spans, chunk_offset, n, cfg_.dim, &vl_err)) {
+      fprintf(stderr, "macseek: invalid vl_spans: %s\n", vl_err.c_str());
+      abort();
+    }
+    const size_t dim = (size_t)cfg_.dim;
+    for (int s = 0; s < n_vl_spans; s++) {
+      const int lo = std::max(chunk_offset, vl_spans[s].start);
+      const int hi = std::min(chunk_offset + n, vl_spans[s].start + vl_spans[s].len);
+      if (hi > lo) n_vl_chunk += (hi - lo);
+    }
+    if (n_vl_chunk > 0) {
+      const size_t need_emb = (size_t)n_vl_chunk * dim * sizeof(float);
+      if (P.vl_emb.size < need_emb) {
+        if (P.vl_emb) Device::get().release(P.vl_emb);
+        P.vl_emb = Device::get().alloc(need_emb, "vl_emb", true);
+      }
+      uint8_t* vmask = (uint8_t*)P.vl_mask.cpu();
+      int32_t* vpos = (int32_t*)P.vl_pos.cpu();
+      float* vemb = (float*)P.vl_emb.cpu();
+      memset(vmask, 0, (size_t)n);
+      eng_mask_u8.assign((size_t)n, 1);
+      int k = 0;
+      for (int s = 0; s < n_vl_spans; s++) {
+        const int lo = std::max(chunk_offset, vl_spans[s].start);
+        const int hi = std::min(chunk_offset + n, vl_spans[s].start + vl_spans[s].len);
+        for (int p = lo; p < hi; p++) {
+          const int t = p - chunk_offset;
+          const int src_row = p - vl_spans[s].start;
+          vmask[t] = 1;
+          eng_mask_u8[(size_t)t] = 0;
+          vpos[k] = t;
+          memcpy(vemb + (size_t)k * dim, vl_spans[s].embeds + (size_t)src_row * dim, dim * sizeof(float));
+          k++;
+        }
+      }
+    }
+  }
+  const bool has_vl = n_vl_chunk > 0;
+
   // ---- CPU: engram hashes + rows (async), token embedding rows ----
   Timer te;
   // Engram rows depend only on token ids. A multi-chunk prefill fetches chunk i+1's rows while chunk i computes
   // (MACSEEK_ENGRAM_AHEAD=0 disables): the hasher state after chunk i is known before chunk i runs.
   static const bool engram_ahead = env_int("MACSEEK_ENGRAM_AHEAD", 1) != 0;
-  auto launch = [&](const int32_t* tk, int m, EngramHasher::State* from, int b, EngramFetcher::Ticket& t0, EngramFetcher::Ticket& t1) {
+  auto launch = [&](const int32_t* tk, int m, EngramHasher::State* from, int b, EngramFetcher::Ticket& t0,
+                    EngramFetcher::Ticket& t1, const uint8_t* mask_u8 = nullptr) {
     std::vector<uint32_t> hs((size_t)m * 48);
-    if (from) hasher_->hash_from(*from, tk, m, hs.data());
-    else hasher_->hash(tk, m, hs.data());
+    std::unique_ptr<bool[]> bmask;
+    if (mask_u8) {
+      bmask.reset(new bool[(size_t)m]);
+      for (int t = 0; t < m; t++) bmask[t] = mask_u8[t] != 0;
+    }
+    if (from) hasher_->hash_from(*from, tk, m, hs.data(), bmask.get());
+    else hasher_->hash(tk, m, hs.data(), bmask.get());
     std::vector<uint64_t> r0((size_t)m * 24), r1((size_t)m * 24);
     for (int t = 0; t < m; t++)
       for (int c = 0; c < 24; c++) { r0[t * 24 + c] = hs[t * 48 + c]; r1[t * 24 + c] = hs[t * 48 + 24 + c]; }
@@ -528,20 +644,20 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     t1 = ef_->fetch(r1.data(), r1.size(), dst + (size_t)m * 24 * eng_rb);
   };
   EngramFetcher::Ticket tk0, tk1;
-  if (P.epend.active && P.epend.toks == toks && P.epend.n == n && P.epend.pos == pos_) {
+  if (!has_vl && P.epend.active && P.epend.toks == toks && P.epend.n == n && P.epend.pos == pos_) {
     P.erow_cur = P.epend.b; tk0 = P.epend.t0; tk1 = P.epend.t1;
     std::vector<uint32_t> tmp((size_t)n * 48);
     hasher_->hash(toks, n, tmp.data());   // advance the streaming state
   } else {
     if (P.epend.active) { P.epend.t0.wait(); P.epend.t1.wait(); }   // stale prefetch: let it finish (buffer reuse)
     P.erow_cur = 0;
-    launch(toks, n, nullptr, 0, tk0, tk1);
+    launch(toks, n, nullptr, 0, tk0, tk1, has_vl ? eng_mask_u8.data() : nullptr);
   }
   P.epend.active = false;
   P.erow = P.erow_b[P.erow_cur];
   te_->fetch(toks, n, P.embrows.cpu());
 
-  const bool dec = n == 1;
+  const bool dec = (n == 1) && !has_vl;
   static const bool tbl_mode = env_int("MACSEEK_DEC_TABLE", 1) != 0;
   static const bool dec_layer_mod = env_int("MACSEEK_DEC_LAYER", 1) != 0;
   static const bool force2 = env_int("MACSEEK_PROF_FORCE", 0) == 2;
@@ -613,6 +729,10 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   if (!can_use_pre) {
     e = std::make_unique<Enc>();
     arch::encode_embed(*e, emb_type, P.embrows, (uint32_t)emb_rb, h, n, 4);
+    if (has_vl) {
+      e->barrier();
+      arch::encode_vl_embed(*e, h, P.vl_emb, P.vl_pos, n_vl_chunk, 4);
+    }
     e->barrier();   // the layer-0 hc step reads h (with lazy engram kv nothing else separates them)
     // layer-0 attention mix_prev = identity (pre = [1,0,0,0])
     if (!use_dmod) {
@@ -729,7 +849,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       arch::HcStep a; a.h_in = h; a.h_out = h; a.x_sub = P.sub; a.mix_prev = P.mixF; a.n = n;
       arch::encode_hc_step(E, a, P.asc); E.barrier();
       Buffer kvb = l == cfg_.engram_layers[0] ? ekv_l[0] : ekv_l[1];
-      arch::encode_engram_gate(E, h, kvb, L.engram_gate.b, n, P.asc); E.barrier();
+      arch::encode_engram_gate(E, h, kvb, L.engram_gate.b, n, P.asc, {}, has_vl ? P.vl_mask : Buffer{}); E.barrier();
       arch::HcStep c; c.h_in = h; c.h_out = h; c.mix_prev = P.mixF; c.fn = L.hc_attn_fn.b; c.scale = L.hc_attn_scale.b;
       c.base = L.hc_attn_base.b; c.mix_out = P.mixA; c.norm_w = L.attn_norm.b; c.x_out = P.x; c.n = n;
       arch::encode_hc_step(E, c, P.asc); E.barrier();
@@ -827,7 +947,10 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       linear(E, L.gate_inp, P.x, P.rlog, n);
       if (pf_pred && n >= pf_prefetch_min && l + 1 < cfg_.n_layers) linear(E, P.L[l + 1].gate_inp, P.x, P.plog_n, n);
       E.barrier();
-      arch::encode_router_topk(E, P.rlog, L.bias.b, P.rids, P.rw, n);
+      if (has_vl && L.bias_vl)
+        arch::encode_router_topk_vl(E, P.rlog, L.bias.b, L.bias_vl.b, P.vl_mask, P.rids, P.rw, n);
+      else
+        arch::encode_router_topk(E, P.rlog, L.bias.b, P.rids, P.rw, n);
     }
     E.barrier();
     fill(E, P.sub, (size_t)n * 5120);  // MoE accumulates into sub (sub was consumed by the hc step above)
@@ -1278,7 +1401,9 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       Timer troute;
       const float* rw = (const float*)P.rw.cpu();
       if (l == 0) {
+        const uint8_t* vmask = has_vl ? (const uint8_t*)P.vl_mask.cpu() : nullptr;
         for (int t = 0; t < n; t++) {
+          if (vmask && vmask[t]) continue;
           if ((uint32_t)toks[t] >= P.l0_tab.size()) continue;
           auto& ent = P.l0_tab[(uint32_t)toks[t]];
           ent.tok = toks[t];

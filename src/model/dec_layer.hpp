@@ -22,7 +22,7 @@ struct W {  // one weight: buffer + kernel type + shape
 struct LayerW {
   W attn_norm, ffn_norm, q_a, q_a_norm, q_b, kv, kv_norm, o_a, o_b, sinks;
   W c_kv, c_gate, c_norm, idx_qb, idx_proj, idx_k, idx_knorm;
-  W gate_inp, bias;
+  W gate_inp, bias, bias_vl;
   Buffer gate_inp_bf16;  // optional bit-exact BF16 copy of gate_inp (when low 16 bits of all F32 weights are 0)
   W sh_gate, sh_up, sh_down;
   W hc_attn_fn, hc_attn_scale, hc_attn_base, hc_ffn_fn, hc_ffn_scale, hc_ffn_base;

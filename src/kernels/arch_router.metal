@@ -72,6 +72,23 @@ kernel void arch_router_topk(device const float* logits [[buffer(0)]],
   arch_topk6(logits + (ulong)t * ARCH_NEXP, bias, p.route_scale, lane, ids + t * ARCH_TOPK, wts + t * ARCH_TOPK);
 }
 
+// Same as arch_router_topk, selecting bias_vl on image-span tokens (vl_mask[t] != 0) and bias elsewhere.
+kernel void arch_router_topk_vl(device const float* logits [[buffer(0)]],
+                                device const float* bias [[buffer(1)]],
+                                device const float* bias_vl [[buffer(2)]],
+                                device const uchar* vl_mask [[buffer(3)]],
+                                device int* ids [[buffer(4)]],
+                                device float* wts [[buffer(5)]],
+                                constant ArchRouterParams& p [[buffer(6)]],
+                                uint tg [[threadgroup_position_in_grid]],
+                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+  uint t = tg * 4 + sg;
+  if (t >= p.n_tokens) return;
+  device const float* b = vl_mask[t] ? bias_vl : bias;
+  arch_topk6(logits + (ulong)t * ARCH_NEXP, b, p.route_scale, lane, ids + t * ARCH_TOPK, wts + t * ARCH_TOPK);
+}
+
 // Decode: fused F32 matvec x[5120] . W[384][5120] + top-6 in one dispatch (last threadgroup selects).
 // grid: n_groups threadgroups (384 % (n_groups) == 0), any T multiple of 32. Also writes logits [384].
 kernel void arch_router_fused(device const float* x [[buffer(0)]],

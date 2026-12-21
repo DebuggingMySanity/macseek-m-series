@@ -56,7 +56,7 @@ struct Args {
 
 // options that take a value
 bool takes_value(const std::string& a) {
-  static const char* kv[] = {"-m", "--model", "-p", "--prompt", "-f", "--file", "--bench", "--thinking-mode",
+  static const char* kv[] = {"-m", "--model", "--mmproj", "-p", "--prompt", "-f", "--file", "--bench", "--thinking-mode",
                              "--effort", "--host", "--port", "--max-tokens"};
   for (auto* k : kv)
     if (a == k) return true;
@@ -267,6 +267,7 @@ void on_signal(int) {
 }
 
 int cmd_serve(const Args& a) {
+  if (a.has("--mmproj")) setenv("MACSEEK_MMPROJ", a.get("--mmproj").c_str(), 1);
   auto tk = load_tok(a);
   std::unique_ptr<server::Backend> backend;
   if (a.flag("--echo")) {

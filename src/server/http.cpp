@@ -11,6 +11,8 @@
 #include <cstring>
 #include <ctime>
 
+#include "model/ds41.hpp"
+#include "model/vision.hpp"
 #include "tok/chat.hpp"
 #include "tok/json.hpp"
 
@@ -457,10 +459,22 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
     return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive);
   chat::Options opt;
   std::string prompt;
-  if (!chat::format_request(body, prompt, &err, &opt)) return send_response(fd, 400, error_json(err), keep_alive);
+  std::vector<Value> image_blocks;
+  if (!chat::format_request(body, prompt, &err, &opt, &image_blocks))
+    return send_response(fd, 400, error_json(err), keep_alive);
   const bool thinking = opt.thinking_mode == "thinking";
-  std::vector<int32_t> ids = tok_.encode(prompt, true, false);
+  std::vector<int32_t> raw_ids = tok_.encode(prompt, true, false);
   GenParams gp = parse_params(body, cfg_.default_max_tokens);
+  std::vector<int32_t> ids;
+  if (!image_blocks.empty()) {
+    int status = 400;
+    if (!be_.prepare_images(image_blocks, raw_ids, ids, gp.images, &err, &status)) {
+      const int code = (status >= 400 && status < 500) ? status : 400;
+      return send_response(fd, code, error_json(err), keep_alive);
+    }
+  } else {
+    ids = std::move(raw_ids);
+  }
   const bool stream = body["stream"].as_bool(false);
   const bool include_usage = body["stream_options"]["include_usage"].as_bool(false);
 
@@ -723,6 +737,130 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
   r.set("usage", std::move(u));
   r.set("timings", timings_json(be_.last_stats()));
   return send_response(fd, 200, r.dump(), keep_alive);
+}
+
+bool prepare_multimodal_images(const ds41::VisionEncoder* ve, int model_dim,
+                               const std::vector<json::Value>& image_blocks,
+                               const std::vector<int32_t>& raw_ids,
+                               std::vector<int32_t>& expanded_ids,
+                               std::vector<ImageAttachment>& out_atts,
+                               std::string* err,
+                               int* http_status) {
+  if (http_status) *http_status = 400;
+  if (image_blocks.empty()) {
+    expanded_ids = raw_ids;
+    out_atts.clear();
+    return true;
+  }
+  if (!ve) {
+    if (err) *err = "vision projector (mmproj) is not loaded; place mmproj-*.gguf in the model folder or set MACSEEK_MMPROJ";
+    return false;
+  }
+  if (!ve->validate_for_model_dim(model_dim, err)) {
+    return false;
+  }
+  const auto& lim = ve->limits();
+  if ((int)image_blocks.size() > lim.max_images_per_request) {
+    if (http_status) *http_status = 413;
+    if (err) {
+      *err = "too many images in request (" + std::to_string(image_blocks.size()) +
+             " > max " + std::to_string(lim.max_images_per_request) + ")";
+    }
+    return false;
+  }
+  size_t n_ph = 0;
+  for (int32_t id : raw_ids) if (id == ds41::kImageTokenId) n_ph++;
+  if (n_ph != image_blocks.size()) {
+    if (err) {
+      *err = "image placeholder count mismatch (" + std::to_string(n_ph) + " placeholders vs " +
+             std::to_string(image_blocks.size()) + " image blocks)";
+    }
+    return false;
+  }
+  const size_t dim = (size_t)model_dim;
+  uint64_t rem_pixels = lim.max_request_pixels;
+  expanded_ids.clear();
+  out_atts.clear();
+  expanded_ids.reserve(raw_ids.size() + image_blocks.size() * 256);
+  out_atts.reserve(image_blocks.size());
+  size_t img_idx = 0;
+  for (int32_t id : raw_ids) {
+    if (id != ds41::kImageTokenId) {
+      expanded_ids.push_back(id);
+      continue;
+    }
+    bool over_budget = false;
+    auto sp = ve->encode_json_block(image_blocks[img_idx++], /*allow_local_file=*/false, err, &over_budget, &rem_pixels);
+    if (!sp) {
+      if (over_budget && http_status) *http_status = 413;
+      return false;
+    }
+    if (sp->n_tokens <= 0 || sp->proj_dim != model_dim || sp->embeds.size() != (size_t)sp->n_tokens * dim) {
+      if (err) {
+        *err = "encoded image embedding buffer size (" + std::to_string(sp->embeds.size()) +
+               ") does not match expected (" + std::to_string((size_t)std::max(0, sp->n_tokens) * dim) + ")";
+      }
+      return false;
+    }
+    ImageAttachment att;
+    att.hash_lo = sp->hash_lo;
+    att.hash_hi = sp->hash_hi;
+    att.start = (int)expanded_ids.size();
+    att.n_tokens = sp->n_tokens;
+    att.embeds = sp->embeds.data();
+    att.embeds_len = sp->embeds.size();
+    att.owner = sp;
+    out_atts.push_back(std::move(att));
+    expanded_ids.insert(expanded_ids.end(), (size_t)sp->n_tokens, ds41::kImageTokenId);
+  }
+  return true;
+}
+
+bool slice_image_attachments(const std::vector<ImageAttachment>& images,
+                             int seg_off, int seg_len, int model_dim,
+                             std::vector<ds41::VlSpan>& out_spans,
+                             std::string* err) {
+  out_spans.clear();
+  if (images.empty() || seg_len <= 0) return seg_len >= 0 && model_dim > 0;
+  if (model_dim <= 0 || seg_off < 0) {
+    if (err) *err = "invalid model_dim or segment bounds for image slice";
+    return false;
+  }
+  const size_t dim = (size_t)model_dim;
+  int prev_end = 0;
+  for (size_t idx = 0; idx < images.size(); idx++) {
+    const auto& cur = images[idx];
+    if (cur.start < 0 || cur.n_tokens <= 0 || !cur.embeds) {
+      if (err) *err = "invalid ImageAttachment metadata or null embedding buffer";
+      return false;
+    }
+    if (idx > 0 && cur.start < prev_end) {
+      if (err) *err = "overlapping or unsorted ImageAttachment spans";
+      return false;
+    }
+    prev_end = cur.start + cur.n_tokens;
+    if ((size_t)cur.n_tokens > cur.embeds_len / dim) {
+      if (err) {
+        *err = "image embedding buffer length (" + std::to_string(cur.embeds_len) +
+               " floats) is smaller than attachment (" + std::to_string((size_t)cur.n_tokens * dim) + " floats)";
+      }
+      return false;
+    }
+    const int lo = std::max(seg_off, cur.start);
+    const int hi = std::min(seg_off + seg_len, cur.start + cur.n_tokens);
+    if (hi > lo) {
+      const size_t row0 = (size_t)(lo - cur.start);
+      const size_t sub_tokens = (size_t)(hi - lo);
+      const size_t off = row0 * dim;
+      const size_t rem = cur.embeds_len - off;
+      if (sub_tokens > rem / dim) {
+        if (err) *err = "image embedding slice exceeds attachment buffer length";
+        return false;
+      }
+      out_spans.push_back(ds41::VlSpan{lo - seg_off, hi - lo, cur.embeds + off, rem});
+    }
+  }
+  return true;
 }
 
 }  // namespace ms::server

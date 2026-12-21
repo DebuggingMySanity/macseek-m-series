@@ -18,11 +18,16 @@ kernel void arch_engram_gate(device float* h [[buffer(0)]],
                              device const float* w [[buffer(2)]],
                              device float* gate_out [[buffer(3)]],
                              constant ArchEngramParams& p [[buffer(4)]],
+                             device const uchar* vl_mask [[buffer(5)]],
                              uint t [[threadgroup_position_in_grid]],
                              ushort tid [[thread_position_in_threadgroup]],
                              ushort T [[threads_per_threadgroup]],
                              ushort sg [[simdgroup_index_in_threadgroup]],
                              ushort lane [[thread_index_in_simdgroup]]) {
+  if (p.pad != 0 && vl_mask[t] != 0) {
+    if (tid < 4) gate_out[t * 4 + tid] = 0.0f;
+    return;
+  }
   threadgroup float scratch[32][12];
   threadgroup float gate[4];
   const ushort nsg = T / 32;
@@ -213,4 +218,27 @@ kernel void arch_embed_q8_0(device const uchar* rows [[buffer(0)]],
   const float y = float(((device const char*)blk)[2 + j]) * d;
   device float* o = h + (ulong)t * p.copies * p.dim + elem;
   for (uint cp = 0; cp < p.copies; cp++) o[cp * p.dim] = y;
+}
+
+struct ArchVlEmbedParams {
+  uint n_vl;
+  uint copies;
+  uint dim;
+  uint pad;
+};
+
+// Overwrite image-span token positions in h [n_tokens][copies][dim] with VL embeddings [n_vl][dim].
+// grid: n_vl * dim threads.
+kernel void arch_vl_embed(device float* h [[buffer(0)]],
+                          device const float* vl_emb [[buffer(1)]],
+                          device const int* vl_pos [[buffer(2)]],
+                          constant ArchVlEmbedParams& p [[buffer(3)]],
+                          uint i [[thread_position_in_grid]]) {
+  const uint k = i / p.dim;
+  if (k >= p.n_vl) return;
+  const uint d = i - k * p.dim;
+  const float v = vl_emb[(ulong)k * p.dim + d];
+  const int t = vl_pos[k];
+  device float* o = h + (ulong)t * p.copies * p.dim + d;
+  for (uint c = 0; c < p.copies; c++) o[c * p.dim] = v;
 }

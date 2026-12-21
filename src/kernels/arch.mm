@@ -226,6 +226,20 @@ void encode_router_topk(Enc& e, Buffer logits, Buffer bias, Buffer ids, Buffer w
   e.dispatch_groups((n + 3) / 4, 1, 1, 128);
 }
 
+void encode_router_topk_vl(Enc& e, Buffer logits, Buffer bias, Buffer bias_vl, Buffer vl_mask, Buffer ids, Buffer w, int n) {
+  ARCH_PSO(p, "arch_router_topk_vl");
+  RouterParams P{(uint32_t)n, 0, kRouteScale, 0};
+  e.set_pipeline(p);
+  e.set_buffer(0, logits);
+  e.set_buffer(1, bias);
+  e.set_buffer(2, bias_vl);
+  e.set_buffer(3, vl_mask);
+  e.set_buffer(4, ids);
+  e.set_buffer(5, w);
+  e.set_value(6, P);
+  e.dispatch_groups((n + 3) / 4, 1, 1, 128);
+}
+
 RouteLists RouteLists::create(int max_tokens) {
   auto& d = Device::get();
   RouteLists L;
@@ -264,16 +278,17 @@ void encode_route_lists(Enc& e, Buffer ids, Buffer w, int n, const RouteLists& L
   e.dispatch_groups(kExperts / 8, 1, 1, 256);
 }
 
-void encode_engram_gate(Enc& e, Buffer h, Buffer kv, Buffer w, int n, const Scratch& s, Buffer gate_out) {
+void encode_engram_gate(Enc& e, Buffer h, Buffer kv, Buffer w, int n, const Scratch& s, Buffer gate_out, Buffer vl_mask) {
   ARCH_PSO(p, "arch_engram_gate");
   if (!gate_out && n > s.max_tokens) { fprintf(stderr, "arch: engram n=%d > scratch\n", n); abort(); }
-  EngramParams P{(uint32_t)n, kNormEps, kEngramClamp, 0};
+  EngramParams P{(uint32_t)n, kNormEps, kEngramClamp, vl_mask ? 1u : 0u};
   e.set_pipeline(p);
   e.set_buffer(0, h);
   e.set_buffer(1, kv);
   e.set_buffer(2, w);
   e.set_buffer(3, gate_out ? gate_out : s.gate);
   e.set_value(4, P);
+  e.set_buffer(5, vl_mask ? vl_mask : s.dummy);
   e.dispatch_groups(n, 1, 1, 1024);
 }
 
@@ -334,6 +349,18 @@ void encode_embed(Enc& e, int gtype, Buffer rows, uint32_t row_stride, Buffer h,
 
 void encode_embed_q6k(Enc& e, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies) {
   encode_embed(e, 14, rows, row_stride, h, n, copies);
+}
+
+void encode_vl_embed(Enc& e, Buffer h, Buffer vl_emb, Buffer vl_pos, int n_vl, int copies) {
+  if (n_vl <= 0) return;
+  ARCH_PSO(p, "arch_vl_embed");
+  struct { uint32_t n_vl, copies, dim, pad; } P{(uint32_t)n_vl, (uint32_t)copies, (uint32_t)kDim, 0};
+  e.set_pipeline(p);
+  e.set_buffer(0, h);
+  e.set_buffer(1, vl_emb);
+  e.set_buffer(2, vl_pos);
+  e.set_value(3, P);
+  e.dispatch_threads((size_t)n_vl * kDim, 1, 1, 256);
 }
 
 void encode_argmax(Enc& e, Buffer logits, int rows, int V, Buffer out_idx, Buffer out_val, const Scratch& s,

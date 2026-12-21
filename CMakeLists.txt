@@ -41,7 +41,7 @@ file(GLOB_RECURSE LIB_SRCS CONFIGURE_DEPENDS
 add_library(macseek_lib STATIC ${LIB_SRCS})
 target_include_directories(macseek_lib PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(macseek_lib PUBLIC MACSEEK_METALLIB="${METALLIB}")
-target_link_libraries(macseek_lib PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore")
+target_link_libraries(macseek_lib PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore" "-framework ImageIO" "-framework CoreGraphics")
 add_dependencies(macseek_lib metallib)
 
 file(GLOB APP_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/app/*.cpp ${CMAKE_SOURCE_DIR}/src/app/*.mm)
