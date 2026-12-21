@@ -331,6 +331,244 @@ void cpu_gemm(const double* x, const float* w, const float* b, double* y, int n,
   }
 }
 
+struct SynthBlkIdx {
+  size_t ln1, qkv_w, qkv_b, out_w, out_b, ln2, gw, uw, dw;
+};
+
+struct SynthTensors {
+  std::vector<SynthTensor> ts;
+  std::vector<SynthBlkIdx> bi;
+  size_t i_pw = 0, i_pb = 0, i_pl = 0, i_m1w = 0, i_m1b = 0, i_m2w = 0, i_m2b = 0, i_st = 0, i_en = 0, i_nl = 0;
+};
+
+// Build a self-contained synthetic mmproj GGUF with NL ViT layers, a 3x3 pixel-unshuffle Aligner and delimiters, and
+// write it to a temp file. Returns the path (caller unlinks); S.ts holds dequantized weights, S.bi the layer indices.
+std::string write_synthetic_mmproj(int NL, int D, int H, int I, int P, int R, int PD, SynthTensors& S) {
+  uint64_t seed = 42;
+  auto& ts = S.ts;
+  auto& bi = S.bi;
+  ts.clear();
+  bi.clear();
+  auto add = [&](const std::string& n, std::vector<uint64_t> ne, bool bf16, float sc) -> size_t {
+    ts.push_back(make_tensor(n, ne, bf16, seed, sc));
+    return ts.size() - 1;
+  };
+  const uint64_t uD = (uint64_t)D, uI = (uint64_t)I, uP = (uint64_t)P, uPD = (uint64_t)PD;
+  S.i_pw = add("v.patch_embd.weight", {uP, uP, 3, uD}, false, 0.08f);
+  S.i_pb = add("v.patch_embd.bias", {uD}, false, 0.05f);
+  S.i_pl = add("v.post_ln.weight", {uD}, false, 0.5f);
+  S.i_m1w = add("mm.1.weight", {uD * (uint64_t)R * R, uPD}, true, 0.06f);
+  S.i_m1b = add("mm.1.bias", {uPD}, false, 0.05f);
+  S.i_m2w = add("mm.2.weight", {uPD, uPD}, true, 0.06f);
+  S.i_m2b = add("mm.2.bias", {uPD}, false, 0.05f);
+  S.i_st = add("v.token_embd.img_start", {uPD}, false, 0.2f);
+  S.i_en = add("v.token_embd.img_end", {uPD}, false, 0.2f);
+  S.i_nl = add("v.image_newline", {uPD}, false, 0.2f);
+  bi.resize(NL);
+  for (int l = 0; l < NL; l++) {
+    std::string p = "v.blk." + std::to_string(l) + ".";
+    bi[l].ln1   = add(p + "ln1.weight", {uD}, false, 0.5f);
+    bi[l].qkv_w = add(p + "attn_qkv.weight", {uD, 3 * uD}, true, 0.08f);
+    bi[l].qkv_b = add(p + "attn_qkv.bias", {3 * uD}, false, 0.05f);
+    bi[l].out_w = add(p + "attn_out.weight", {uD, uD}, true, 0.08f);
+    bi[l].out_b = add(p + "attn_out.bias", {uD}, false, 0.05f);
+    bi[l].ln2   = add(p + "ln2.weight", {uD}, false, 0.5f);
+    bi[l].gw    = add(p + "ffn_gate.weight", {uD, uI}, true, 0.08f);
+    bi[l].uw    = add(p + "ffn_up.weight", {uD, uI}, true, 0.08f);
+    bi[l].dw    = add(p + "ffn_down.weight", {uI, uD}, true, 0.08f);
+  }
+  auto bump = [&](size_t idx) {
+    for (float& v : ts[idx].f32) v += 1.0f;
+    memcpy(ts[idx].raw.data(), ts[idx].f32.data(), ts[idx].f32.size() * 4);
+  };
+  bump(S.i_pl);
+  for (int l = 0; l < NL; l++) { bump(bi[l].ln1); bump(bi[l].ln2); }
+
+  // Serialize minimal GGUF v3 file
+  std::vector<uint8_t> gguf;
+  gguf.insert(gguf.end(), {'G', 'G', 'U', 'F'});
+  write_u32(gguf, 3);
+  write_u64(gguf, ts.size());
+  write_u64(gguf, 9);
+  write_kv_u32(gguf, "clip.vision.block_count", NL);
+  write_kv_u32(gguf, "clip.vision.embedding_length", D);
+  write_kv_u32(gguf, "clip.vision.attention.head_count", H);
+  write_kv_u32(gguf, "clip.vision.feed_forward_length", I);
+  write_kv_u32(gguf, "clip.vision.patch_size", P);
+  write_kv_u32(gguf, "clip.vision.projection_dim", PD);
+  write_kv_u32(gguf, "clip.vision.projector.scale_factor", R);
+  write_kv_u32(gguf, "clip.vision.image_min_pixels", 7056);
+  write_kv_f32(gguf, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
+
+  uint64_t data_off = 0;
+  std::vector<uint64_t> offs(ts.size());
+  for (size_t i = 0; i < ts.size(); i++) {
+    data_off = (data_off + 31) & ~31ull;
+    offs[i] = data_off;
+    write_str(gguf, ts[i].name);
+    write_u32(gguf, (uint32_t)ts[i].ne.size());
+    for (uint64_t d0 : ts[i].ne) write_u64(gguf, d0);
+    write_u32(gguf, ts[i].gtype);
+    write_u64(gguf, offs[i]);
+    data_off += ts[i].raw.size();
+  }
+  while (gguf.size() % 32 != 0) gguf.push_back(0);
+  const size_t base = gguf.size();
+  gguf.resize(base + (size_t)data_off, 0);
+  for (size_t i = 0; i < ts.size(); i++) {
+    memcpy(gguf.data() + base + (size_t)offs[i], ts[i].raw.data(), ts[i].raw.size());
+  }
+
+  char tmpl[] = "/tmp/macseek_test_mmproj_XXXXXX";
+  int fd = mkstemp(tmpl);
+  CHECK(fd >= 0);
+  close(fd);
+  std::string tmp_gguf = std::string(tmpl) + ".gguf";
+  unlink(tmpl);
+  {
+    std::ofstream out(tmp_gguf, std::ios::binary);
+    out.write((const char*)gguf.data(), (std::streamsize)gguf.size());
+  }
+  return tmp_gguf;
+}
+
+// Self-contained Metal 4 ViT + 3x3 Aligner parity check for an NL-layer synthetic mmproj vs an independent CPU FP64
+// reference. Runs on any machine (no model files needed); NL=2 checks the math, NL=32 the full-depth layer loop/arena.
+void run_synthetic_parity(int NL) {
+  constexpr int D = 128, H = 2, HD = 64, RD = 32, I = 256, P = 14, R = 3, PD = 256;
+  constexpr int kPatchDim = 3 * P * P;
+  SynthTensors S;
+  const std::string tmp_gguf = write_synthetic_mmproj(NL, D, H, I, P, R, PD, S);
+  const auto& ts = S.ts;
+  const auto& bi = S.bi;
+  const size_t i_pw = S.i_pw, i_pb = S.i_pb, i_pl = S.i_pl, i_m1w = S.i_m1w, i_m1b = S.i_m1b, i_m2w = S.i_m2w,
+               i_m2b = S.i_m2b, i_st = S.i_st, i_en = S.i_en;
+  std::string err;
+  auto ve = ds41::VisionEncoder::load(tmp_gguf, &err, false);
+  unlink(tmp_gguf.c_str());
+  CHECK(ve && err.empty());
+
+  auto png = make_test_png(120, 80);
+  std::vector<float> patches;
+  int vh = 0, vw = 0, lh = 0, lw = 0;
+  CHECK(ve->decode_to_patches(png.data(), png.size(), patches, vh, vw, lh, lw, &err));
+  CHECK(vh > 0 && vw > 0 && lh > 0 && lw > 0);
+
+  ds41::EncodedImageSpan span;
+  std::vector<float> gpu_raw;
+  ve->encode_patches(patches.data(), vh, vw, lh, lw, span, &gpu_raw);
+
+  // Independent CPU FP64 reference
+  const int N = vh * vw, M = lh * lw;
+  std::vector<double> pat64(patches.begin(), patches.end());
+  std::vector<double> x((size_t)N * D), xn((size_t)N * D), qkv((size_t)N * 3 * D);
+  cpu_gemm(pat64.data(), ts[i_pw].f32.data(), ts[i_pb].f32.data(), x.data(), N, D, kPatchDim, false);
+
+  std::vector<double> cos_t((size_t)N * RD), sin_t((size_t)N * RD);
+  for (int ih = 0; ih < vh; ih++) {
+    for (int iw = 0; iw < vw; iw++) {
+      const int idx = ih * vw + iw;
+      for (int k = 0; k < RD / 2; k++) {
+        double inv = 1.0 / std::pow(10000.0, (double)(2 * k) / (double)RD);
+        cos_t[(size_t)idx * RD + k]          = std::cos(ih * inv);
+        sin_t[(size_t)idx * RD + k]          = std::sin(ih * inv);
+        cos_t[(size_t)idx * RD + RD / 2 + k] = std::cos(iw * inv);
+        sin_t[(size_t)idx * RD + RD / 2 + k] = std::sin(iw * inv);
+      }
+    }
+  }
+
+  for (int l = 0; l < NL; l++) {
+    cpu_rmsnorm(x.data(), ts[bi[l].ln1].f32.data(), xn.data(), N, D, 1e-6);
+    cpu_gemm(xn.data(), ts[bi[l].qkv_w].f32.data(), ts[bi[l].qkv_b].f32.data(), qkv.data(), N, 3 * D, D, false);
+    std::vector<double> q((size_t)H * N * HD), k((size_t)H * N * HD), v((size_t)H * N * HD), ao((size_t)N * D);
+    for (int i = 0; i < N; i++) {
+      for (int h = 0; h < H; h++) {
+        const double* qr = qkv.data() + (size_t)i * 3 * D + h * HD;
+        const double* kr = qkv.data() + (size_t)i * 3 * D + D + h * HD;
+        const double* vr = qkv.data() + (size_t)i * 3 * D + 2 * D + h * HD;
+        double* qd = q.data() + ((size_t)h * N + i) * HD;
+        double* kd = k.data() + ((size_t)h * N + i) * HD;
+        double* vd = v.data() + ((size_t)h * N + i) * HD;
+        for (int c = 0; c < RD; c++) {
+          double cs = cos_t[(size_t)i * RD + c], sn = sin_t[(size_t)i * RD + c];
+          qd[c]      = qr[c] * cs - qr[c + RD] * sn;
+          qd[c + RD] = qr[c + RD] * cs + qr[c] * sn;
+          kd[c]      = kr[c] * cs - kr[c + RD] * sn;
+          kd[c + RD] = kr[c + RD] * cs + kr[c] * sn;
+        }
+        for (int c = 0; c < HD; c++) vd[c] = vr[c];
+      }
+    }
+    const double ascale = 1.0 / std::sqrt((double)HD);
+    for (int h = 0; h < H; h++) {
+      for (int qi = 0; qi < N; qi++) {
+        std::vector<double> sc(N);
+        double mx = -INFINITY;
+        for (int ki = 0; ki < N; ki++) {
+          double dot = 0.0;
+          for (int c = 0; c < HD; c++)
+            dot += q[((size_t)h * N + qi) * HD + c] * k[((size_t)h * N + ki) * HD + c];
+          sc[ki] = dot * ascale;
+          mx = std::max(mx, sc[ki]);
+        }
+        double sm = 0.0;
+        for (int ki = 0; ki < N; ki++) { sc[ki] = std::exp(sc[ki] - mx); sm += sc[ki]; }
+        for (int c = 0; c < HD; c++) {
+          double acc = 0.0;
+          for (int ki = 0; ki < N; ki++) acc += (sc[ki] / sm) * v[((size_t)h * N + ki) * HD + c];
+          ao[(size_t)qi * D + h * HD + c] = acc;
+        }
+      }
+    }
+    cpu_gemm(ao.data(), ts[bi[l].out_w].f32.data(), ts[bi[l].out_b].f32.data(), x.data(), N, D, D, true);
+    cpu_rmsnorm(x.data(), ts[bi[l].ln2].f32.data(), xn.data(), N, D, 1e-6);
+    std::vector<double> g((size_t)N * I), u((size_t)N * I);
+    cpu_gemm(xn.data(), ts[bi[l].gw].f32.data(), nullptr, g.data(), N, I, D, false);
+    cpu_gemm(xn.data(), ts[bi[l].uw].f32.data(), nullptr, u.data(), N, I, D, false);
+    for (size_t idx = 0; idx < g.size(); idx++) g[idx] = (g[idx] / (1.0 + std::exp(-g[idx]))) * u[idx];
+    cpu_gemm(g.data(), ts[bi[l].dw].f32.data(), nullptr, x.data(), N, D, I, true);
+  }
+  cpu_rmsnorm(x.data(), ts[i_pl].f32.data(), xn.data(), N, D, 1e-6);
+  std::vector<double> unf((size_t)M * D * R * R, 0.0);
+  for (int oh = 0; oh < lh; oh++) {
+    for (int ow = 0; ow < lw; ow++) {
+      double* dst = unf.data() + (size_t)(oh * lw + ow) * D * R * R;
+      for (int dy = 0; dy < R; dy++) {
+        int ih = oh * R + dy;
+        if (ih >= vh) continue;
+        for (int dx = 0; dx < R; dx++) {
+          int iw = ow * R + dx;
+          if (iw >= vw) continue;
+          for (int c = 0; c < D; c++) dst[c * R * R + dy * R + dx] = xn[(size_t)(ih * vw + iw) * D + c];
+        }
+      }
+    }
+  }
+  std::vector<double> h1((size_t)M * PD), ref_al((size_t)M * PD);
+  cpu_gemm(unf.data(), ts[i_m1w].f32.data(), ts[i_m1b].f32.data(), h1.data(), M, PD, D * R * R, false);
+  for (double& v : h1) v = 0.5 * v * (1.0 + std::erf(v / std::sqrt(2.0)));
+  cpu_gemm(h1.data(), ts[i_m2w].f32.data(), ts[i_m2b].f32.data(), ref_al.data(), M, PD, PD, false);
+
+  CHECK(gpu_raw.size() == ref_al.size());
+  double dot = 0, na = 0, nb = 0, max_err = 0, max_mag = 0;
+  for (size_t i = 0; i < ref_al.size(); i++) {
+    double a = gpu_raw[i], b = ref_al[i];
+    dot += a * b; na += a * a; nb += b * b;
+    max_err = std::max(max_err, std::fabs(a - b));
+    max_mag = std::max(max_mag, std::fabs(b));
+  }
+  double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb));
+  printf("test_vision: Synthetic %d-layer Metal 4 ViT+Aligner vs FP64 ref (N=%d, M=%d): cos=%.8f max_err=%.2e rel=%.2e\n",
+         NL, N, M, cos_sim, max_err, max_err / std::max(1.0, max_mag));
+  CHECK(cos_sim > 0.999999);
+  CHECK(max_err / std::max(1.0, max_mag) < 1e-5);
+  CHECK(span.n_tokens == lh * (lw + 1) + 2);
+  CHECK(std::fabs(span.embeds[0] - bf16_to_f32(f32_to_bf16(ts[i_st].f32[0]))) < 1e-6f);
+  CHECK(std::fabs(span.embeds[(size_t)(span.n_tokens - 1) * PD] - bf16_to_f32(f32_to_bf16(ts[i_en].f32[0]))) < 1e-6f);
+}
+
+
 }  // namespace
 
 int main() {
@@ -405,91 +643,16 @@ int main() {
     printf("test_vision: Metal VL kernels (arch_vl_embed, arch_engram_gate vl_mask, arch_router_topk_vl) OK\n");
   }
 
-  // 2. Self-contained synthetic 2-layer Metal 4 ViT + 3x3 Aligner vs CPU FP64 reference (runs on any machine)
+  // 2. Self-contained synthetic Metal 4 ViT + 3x3 Aligner parity vs CPU FP64 reference at 2 and 32 layers
+  //    (runs on any machine; 32 layers exercises the full-depth layer loop and weight arena offsets)
+  run_synthetic_parity(2);
+  run_synthetic_parity(32);
+
+  // 2a. Synthetic 2-layer encoder reused by the grid/LRU/security/HTTP-guard tests below
   {
-    constexpr int NL = 2, D = 128, H = 2, HD = 64, RD = 32, I = 256, P = 14, R = 3, PD = 256;
-    constexpr int kPatchDim = 3 * P * P;
-    uint64_t seed = 42;
-    std::vector<SynthTensor> ts;
-    auto add = [&](const std::string& n, std::vector<uint64_t> ne, bool bf16, float sc) -> size_t {
-      ts.push_back(make_tensor(n, ne, bf16, seed, sc));
-      return ts.size() - 1;
-    };
-    const size_t i_pw = add("v.patch_embd.weight", {P, P, 3, D}, false, 0.08f);
-    const size_t i_pb = add("v.patch_embd.bias", {D}, false, 0.05f);
-    const size_t i_pl = add("v.post_ln.weight", {D}, false, 0.5f);
-    const size_t i_m1w = add("mm.1.weight", {(uint64_t)D * R * R, PD}, true, 0.06f);
-    const size_t i_m1b = add("mm.1.bias", {PD}, false, 0.05f);
-    const size_t i_m2w = add("mm.2.weight", {PD, PD}, true, 0.06f);
-    const size_t i_m2b = add("mm.2.bias", {PD}, false, 0.05f);
-    const size_t i_st = add("v.token_embd.img_start", {PD}, false, 0.2f);
-    const size_t i_en = add("v.token_embd.img_end", {PD}, false, 0.2f);
-    const size_t i_nl = add("v.image_newline", {PD}, false, 0.2f);
-    struct BlkIdx { size_t ln1, qkv_w, qkv_b, out_w, out_b, ln2, gw, uw, dw; };
-    std::vector<BlkIdx> bi(NL);
-    for (int l = 0; l < NL; l++) {
-      std::string p = "v.blk." + std::to_string(l) + ".";
-      bi[l].ln1   = add(p + "ln1.weight", {D}, false, 0.5f);
-      bi[l].qkv_w = add(p + "attn_qkv.weight", {D, 3 * D}, true, 0.08f);
-      bi[l].qkv_b = add(p + "attn_qkv.bias", {3 * D}, false, 0.05f);
-      bi[l].out_w = add(p + "attn_out.weight", {D, D}, true, 0.08f);
-      bi[l].out_b = add(p + "attn_out.bias", {D}, false, 0.05f);
-      bi[l].ln2   = add(p + "ln2.weight", {D}, false, 0.5f);
-      bi[l].gw    = add(p + "ffn_gate.weight", {D, I}, true, 0.08f);
-      bi[l].uw    = add(p + "ffn_up.weight", {D, I}, true, 0.08f);
-      bi[l].dw    = add(p + "ffn_down.weight", {I, D}, true, 0.08f);
-    }
-    for (size_t idx : {i_pl, bi[0].ln1, bi[0].ln2, bi[1].ln1, bi[1].ln2}) {
-      for (float& v : ts[idx].f32) v += 1.0f;
-      memcpy(ts[idx].raw.data(), ts[idx].f32.data(), ts[idx].f32.size() * 4);
-    }
-
-    // Serialize minimal GGUF v3 file
-    std::vector<uint8_t> gguf;
-    gguf.insert(gguf.end(), {'G', 'G', 'U', 'F'});
-    write_u32(gguf, 3);
-    write_u64(gguf, ts.size());
-    write_u64(gguf, 9);
-    write_kv_u32(gguf, "clip.vision.block_count", NL);
-    write_kv_u32(gguf, "clip.vision.embedding_length", D);
-    write_kv_u32(gguf, "clip.vision.attention.head_count", H);
-    write_kv_u32(gguf, "clip.vision.feed_forward_length", I);
-    write_kv_u32(gguf, "clip.vision.patch_size", P);
-    write_kv_u32(gguf, "clip.vision.projection_dim", PD);
-    write_kv_u32(gguf, "clip.vision.projector.scale_factor", R);
-    write_kv_u32(gguf, "clip.vision.image_min_pixels", 7056);
-    write_kv_f32(gguf, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
-
-    uint64_t data_off = 0;
-    std::vector<uint64_t> offs(ts.size());
-    for (size_t i = 0; i < ts.size(); i++) {
-      data_off = (data_off + 31) & ~31ull;
-      offs[i] = data_off;
-      write_str(gguf, ts[i].name);
-      write_u32(gguf, (uint32_t)ts[i].ne.size());
-      for (uint64_t d0 : ts[i].ne) write_u64(gguf, d0);
-      write_u32(gguf, ts[i].gtype);
-      write_u64(gguf, offs[i]);
-      data_off += ts[i].raw.size();
-    }
-    while (gguf.size() % 32 != 0) gguf.push_back(0);
-    const size_t base = gguf.size();
-    gguf.resize(base + (size_t)data_off, 0);
-    for (size_t i = 0; i < ts.size(); i++) {
-      memcpy(gguf.data() + base + (size_t)offs[i], ts[i].raw.data(), ts[i].raw.size());
-    }
-
-    char tmpl[] = "/tmp/macseek_test_mmproj_XXXXXX";
-    int fd = mkstemp(tmpl);
-    CHECK(fd >= 0);
-    close(fd);
-    std::string tmp_gguf = std::string(tmpl) + ".gguf";
-    unlink(tmpl);
-    {
-      std::ofstream out(tmp_gguf, std::ios::binary);
-      out.write((const char*)gguf.data(), (std::streamsize)gguf.size());
-    }
-
+    constexpr int P = 14, PD = 256;
+    SynthTensors S;
+    const std::string tmp_gguf = write_synthetic_mmproj(2, 128, 2, 256, P, 3, PD, S);
     std::string err;
     auto ve = ds41::VisionEncoder::load(tmp_gguf, &err, false);
     auto ve_bad_attach = ds41::VisionEncoder::load(tmp_gguf, &err, false);
@@ -498,123 +661,6 @@ int main() {
     CHECK(ve && ve_bad_attach && ve_good_attach && err.empty());
 
     auto png = make_test_png(120, 80);
-    std::vector<float> patches;
-    int vh = 0, vw = 0, lh = 0, lw = 0;
-    CHECK(ve->decode_to_patches(png.data(), png.size(), patches, vh, vw, lh, lw, &err));
-    CHECK(vh > 0 && vw > 0 && lh > 0 && lw > 0);
-
-    ds41::EncodedImageSpan span;
-    std::vector<float> gpu_raw;
-    ve->encode_patches(patches.data(), vh, vw, lh, lw, span, &gpu_raw);
-
-    // Independent CPU FP64 reference
-    const int N = vh * vw, M = lh * lw;
-    std::vector<double> pat64(patches.begin(), patches.end());
-    std::vector<double> x((size_t)N * D), xn((size_t)N * D), qkv((size_t)N * 3 * D);
-    cpu_gemm(pat64.data(), ts[i_pw].f32.data(), ts[i_pb].f32.data(), x.data(), N, D, kPatchDim, false);
-
-    std::vector<double> cos_t((size_t)N * RD), sin_t((size_t)N * RD);
-    for (int ih = 0; ih < vh; ih++) {
-      for (int iw = 0; iw < vw; iw++) {
-        const int idx = ih * vw + iw;
-        for (int k = 0; k < RD / 2; k++) {
-          double inv = 1.0 / std::pow(10000.0, (double)(2 * k) / (double)RD);
-          cos_t[(size_t)idx * RD + k]          = std::cos(ih * inv);
-          sin_t[(size_t)idx * RD + k]          = std::sin(ih * inv);
-          cos_t[(size_t)idx * RD + RD / 2 + k] = std::cos(iw * inv);
-          sin_t[(size_t)idx * RD + RD / 2 + k] = std::sin(iw * inv);
-        }
-      }
-    }
-
-    for (int l = 0; l < NL; l++) {
-      cpu_rmsnorm(x.data(), ts[bi[l].ln1].f32.data(), xn.data(), N, D, 1e-6);
-      cpu_gemm(xn.data(), ts[bi[l].qkv_w].f32.data(), ts[bi[l].qkv_b].f32.data(), qkv.data(), N, 3 * D, D, false);
-      std::vector<double> q((size_t)H * N * HD), k((size_t)H * N * HD), v((size_t)H * N * HD), ao((size_t)N * D);
-      for (int i = 0; i < N; i++) {
-        for (int h = 0; h < H; h++) {
-          const double* qr = qkv.data() + (size_t)i * 3 * D + h * HD;
-          const double* kr = qkv.data() + (size_t)i * 3 * D + D + h * HD;
-          const double* vr = qkv.data() + (size_t)i * 3 * D + 2 * D + h * HD;
-          double* qd = q.data() + ((size_t)h * N + i) * HD;
-          double* kd = k.data() + ((size_t)h * N + i) * HD;
-          double* vd = v.data() + ((size_t)h * N + i) * HD;
-          for (int c = 0; c < RD; c++) {
-            double cs = cos_t[(size_t)i * RD + c], sn = sin_t[(size_t)i * RD + c];
-            qd[c]      = qr[c] * cs - qr[c + RD] * sn;
-            qd[c + RD] = qr[c + RD] * cs + qr[c] * sn;
-            kd[c]      = kr[c] * cs - kr[c + RD] * sn;
-            kd[c + RD] = kr[c + RD] * cs + kr[c] * sn;
-          }
-          for (int c = 0; c < HD; c++) vd[c] = vr[c];
-        }
-      }
-      const double ascale = 1.0 / std::sqrt((double)HD);
-      for (int h = 0; h < H; h++) {
-        for (int qi = 0; qi < N; qi++) {
-          std::vector<double> sc(N);
-          double mx = -INFINITY;
-          for (int ki = 0; ki < N; ki++) {
-            double dot = 0.0;
-            for (int c = 0; c < HD; c++)
-              dot += q[((size_t)h * N + qi) * HD + c] * k[((size_t)h * N + ki) * HD + c];
-            sc[ki] = dot * ascale;
-            mx = std::max(mx, sc[ki]);
-          }
-          double sm = 0.0;
-          for (int ki = 0; ki < N; ki++) { sc[ki] = std::exp(sc[ki] - mx); sm += sc[ki]; }
-          for (int c = 0; c < HD; c++) {
-            double acc = 0.0;
-            for (int ki = 0; ki < N; ki++) acc += (sc[ki] / sm) * v[((size_t)h * N + ki) * HD + c];
-            ao[(size_t)qi * D + h * HD + c] = acc;
-          }
-        }
-      }
-      cpu_gemm(ao.data(), ts[bi[l].out_w].f32.data(), ts[bi[l].out_b].f32.data(), x.data(), N, D, D, true);
-      cpu_rmsnorm(x.data(), ts[bi[l].ln2].f32.data(), xn.data(), N, D, 1e-6);
-      std::vector<double> g((size_t)N * I), u((size_t)N * I);
-      cpu_gemm(xn.data(), ts[bi[l].gw].f32.data(), nullptr, g.data(), N, I, D, false);
-      cpu_gemm(xn.data(), ts[bi[l].uw].f32.data(), nullptr, u.data(), N, I, D, false);
-      for (size_t idx = 0; idx < g.size(); idx++) g[idx] = (g[idx] / (1.0 + std::exp(-g[idx]))) * u[idx];
-      cpu_gemm(g.data(), ts[bi[l].dw].f32.data(), nullptr, x.data(), N, D, I, true);
-    }
-    cpu_rmsnorm(x.data(), ts[i_pl].f32.data(), xn.data(), N, D, 1e-6);
-    std::vector<double> unf((size_t)M * D * R * R, 0.0);
-    for (int oh = 0; oh < lh; oh++) {
-      for (int ow = 0; ow < lw; ow++) {
-        double* dst = unf.data() + (size_t)(oh * lw + ow) * D * R * R;
-        for (int dy = 0; dy < R; dy++) {
-          int ih = oh * R + dy;
-          if (ih >= vh) continue;
-          for (int dx = 0; dx < R; dx++) {
-            int iw = ow * R + dx;
-            if (iw >= vw) continue;
-            for (int c = 0; c < D; c++) dst[c * R * R + dy * R + dx] = xn[(size_t)(ih * vw + iw) * D + c];
-          }
-        }
-      }
-    }
-    std::vector<double> h1((size_t)M * PD), ref_al((size_t)M * PD);
-    cpu_gemm(unf.data(), ts[i_m1w].f32.data(), ts[i_m1b].f32.data(), h1.data(), M, PD, D * R * R, false);
-    for (double& v : h1) v = 0.5 * v * (1.0 + std::erf(v / std::sqrt(2.0)));
-    cpu_gemm(h1.data(), ts[i_m2w].f32.data(), ts[i_m2b].f32.data(), ref_al.data(), M, PD, PD, false);
-
-    CHECK(gpu_raw.size() == ref_al.size());
-    double dot = 0, na = 0, nb = 0, max_err = 0, max_mag = 0;
-    for (size_t i = 0; i < ref_al.size(); i++) {
-      double a = gpu_raw[i], b = ref_al[i];
-      dot += a * b; na += a * a; nb += b * b;
-      max_err = std::max(max_err, std::fabs(a - b));
-      max_mag = std::max(max_mag, std::fabs(b));
-    }
-    double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb));
-    printf("test_vision: Synthetic 2-layer Metal 4 ViT+Aligner vs FP64 ref (N=%d, M=%d): cos=%.8f max_err=%.2e rel=%.2e\n",
-           N, M, cos_sim, max_err, max_err / std::max(1.0, max_mag));
-    CHECK(cos_sim > 0.999999);
-    CHECK(max_err / std::max(1.0, max_mag) < 1e-5);
-    CHECK(span.n_tokens == lh * (lw + 1) + 2);
-    CHECK(std::fabs(span.embeds[0] - bf16_to_f32(f32_to_bf16(ts[i_st].f32[0]))) < 1e-6f);
-    CHECK(std::fabs(span.embeds[(size_t)(span.n_tokens - 1) * PD] - bf16_to_f32(f32_to_bf16(ts[i_en].f32[0]))) < 1e-6f);
 
     // 2b. Grid planner aspect-ratio & resolution boundary invariants + LRU cache + JSON security guards
     const std::pair<int, int> dims[] = {{64, 64}, {600, 400}, {1920, 1080}, {3840, 2160}, {7680, 4320}, {2400, 180}, {180, 2400}};
