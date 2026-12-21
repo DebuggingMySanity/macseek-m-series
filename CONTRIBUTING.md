@@ -1,0 +1,84 @@
+# Contributing to MacSeek
+
+MacSeek is a from-scratch C++20 / Objective-C++ / Metal 4 inference engine for DeepSeek-V4.1-Flash on a 64 GB Apple Silicon Mac. Contributions are welcome — bug fixes, kernel work, benchmarks from other Macs, tests, and docs.
+
+## Before you start
+
+Build and test on Apple Silicon (macOS 26+, Metal 4, CMake ≥ 3.26, Ninja, Xcode CLT):
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+ninja -C build
+(cd build && ctest)          # kernel and module tests (most need no model files)
+```
+
+- Only one process may load the model at a time. Wrap model runs with `tools/modellock.sh`.
+- Model-level checks and quality gates are described in [docs/modules/oracle.md](docs/modules/oracle.md) and [README.md](README.md#correctness).
+- Never state performance, hardware support, or features you have not measured. Mark untested things as untested.
+- Do not copy llama.cpp or ggml code into the engine; llama.cpp is used only as an oracle and baseline.
+
+## Pull requests
+
+**All changes go through a pull request — do not push directly to `main`.** Work on a branch in your fork and open a PR against `main`.
+
+Every PR must fill in the PR body template at [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) (GitHub pre-fills it automatically):
+
+1. **Summary** — what changed and why, in one or two sentences.
+2. **Changes** — bullet list of the concrete edits.
+3. **Type of change** — `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, or `chore`.
+4. **Verification** — build and `ctest` results, plus model-level gates or measured numbers for perf changes (mark anything untested as untested).
+5. **AI disclosure** — required when a Claude model was used (see below).
+6. **Checklist** — no llama.cpp/ggml code in the engine, claims measured, docs updated.
+
+### AI use — Claude models (mandatory)
+
+**AI-assisted PRs are very welcome.** If Anthropic/Claude models helped author the PR or any part of the contribution, please **double-check your work** before opening it: review every changed line yourself, run the build and tests, and verify any performance or quality numbers are actually measured. You are responsible for the correctness of what you submit.
+
+If you use a Claude model in any way to prepare a contribution — **Claude Code, Claude API, or any Claude model** — you:
+
+- **MUST open a pull request** (never push directly to `main`).
+- **MUST state clearly in the PR body that the PR was written by Claude.** Set the PR template's AI disclosure line to:
+
+  ```markdown
+  - Written by Claude: **yes** — Claude <model> via <tool/API> (<short description of what Claude wrote>)
+  ```
+
+  Do not omit, hide, or weaken this statement. A PR without it will be sent back for disclosure.
+- Use the human user's own git identity for commits. Do not add `Co-Authored-By: Claude` or similar trailers; disclosure belongs in the PR body.
+
+## Commit messages
+
+Use the format already used in this repository:
+
+```text
+<type>(<scope>): <summary>
+
+Why:
+<the motivation or bug being fixed>
+
+What:
+<concise description of the change>
+
+Verification:
+<tests run and results; measured numbers only, mark untested items as untested>
+```
+
+- `type`: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `bench`, `chore`.
+- `scope`: `core`, `gguf`, `model`, `store`, `kernels`, `tok`, `server`, `app`, `vision`, `build`, `docs`, `bench` (pick the closest module directory; use `docs` for documentation-only changes).
+- `summary`: imperative mood, 72 characters or fewer, no trailing period.
+- Keep one logical change per commit. Explain *why* in the body; put measured before/after numbers in `Verification`.
+
+A ready-to-use commit message template lives at [`.github/commit_template.txt`](.github/commit_template.txt). Enable it for this clone with:
+
+```sh
+git config commit.template .github/commit_template.txt
+```
+
+## Code and docs guidelines
+
+- **C++20 / Objective-C++ / MSL 4.** Match the style of the module you are editing; keep host/GPU interfaces consistent with the existing `src/` layout (`src/core`, `src/gguf`, `src/model`, `src/store`, `src/kernels`, `src/tok`, `src/server`, `src/app`).
+- **Tests.** Every kernel needs a CPU reference and a `ctest`; add or update tests in `tests/` for behavior changes. Algorithm invariants (e.g. chunked prefill equals one-shot, bit-exact snapshot round trips) must keep passing.
+- **Perf changes.** Include `tools/quick.sh` output or equivalent before/after measurements. Until a model-level gate passes, label the change untested.
+- **Scripts.** Keep shell scripts macOS bash 3.2-compatible, `set -euo pipefail`, and shellcheck-clean.
+- **Docs.** Plain language, no personal paths or credentials. Update the relevant `docs/` page and `README.md` when flags, behavior, or numbers change.
+- **Legacy code.** `legacy/llama-cpp-recipe` is a separate runtime and shares no code with the engine; engine PRs must not modify it unless the change is specifically for that recipe.
