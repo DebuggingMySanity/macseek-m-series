@@ -721,7 +721,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
   }
   static const bool pre_encode_on = env_int("MACSEEK_DEC_PRE_ENCODE", 1) != 0;
   static const char* dbg_path_pre = getenv("MACSEEK_DBG_DUMP");
-  const bool can_use_pre = pre_encode_on && use_dmod && !dbg_path_pre && P.pre.enc && P.pre.pos == start &&
+  // VL chunks always inject embeddings/gates in the fresh encode path below, never via the pre-encoded decode CB.
+  const bool can_use_pre = pre_encode_on && use_dmod && !dbg_path_pre && !has_vl && P.pre.enc && P.pre.pos == start &&
                            P.pre.engram_overlap == dec_engram_overlap && P.erow_cur == 0;
   if (!can_use_pre) P.pre.clear();
 
