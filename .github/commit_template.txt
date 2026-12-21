@@ -1,0 +1,13 @@
+# <type>(<scope>): <summary>
+#   type:    feat | fix | perf | refactor | test | docs | bench | chore
+#   scope:   core | gguf | model | store | kernels | tok | server | app | vision | build | docs | bench
+#   summary: imperative mood, <= 72 chars, no trailing period
+#
+# Why:
+#   <the motivation / bug being fixed>
+#
+# What:
+#   <concise description of the change>
+#
+# Verification:
+#   <tests run, measured numbers; mark anything untested as untested>
