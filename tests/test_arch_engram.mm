@@ -286,6 +286,13 @@ int main() {
       fs::remove(dir_engram, ec);
       disc_ok &= (find_engram_path("Model-Q1_0.gguf") == "./engram/Model-Engram-IQ4_NL.gguf");
       fs::current_path(orig_cwd, ec);
+      // Integrated single-file model whose name contains "Engram-" must still be discovered when alone in a dir
+      const fs::path solo = tmp / "solo_integrated";
+      fs::create_directories(solo, ec);
+      const fs::path integrated = solo / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K.gguf";
+      touch(integrated);
+      disc_ok &= (find_split1_in_dir(solo.string()) == integrated.string());
+      disc_ok &= (find_engram_path(integrated.string()) != integrated.string());
     }
     fs::remove_all(tmp, ec);
     printf("  %-44s %s\n", "find_engram_path / find_split1_in_dir", disc_ok ? "ok" : "FAIL");
