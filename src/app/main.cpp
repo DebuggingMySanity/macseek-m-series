@@ -56,7 +56,7 @@ struct Args {
 
 // options that take a value
 bool takes_value(const std::string& a) {
-  static const char* kv[] = {"-m", "--model", "--mmproj", "-p", "--prompt", "-f", "--file", "--bench", "--thinking-mode",
+  static const char* kv[] = {"-m", "--model", "--mmproj", "--engram", "-p", "--prompt", "-f", "--file", "--bench", "--thinking-mode",
                              "--effort", "--host", "--port", "--max-tokens"};
   for (auto* k : kv)
     if (a == k) return true;
@@ -324,6 +324,7 @@ int main(int argc, char** argv) {
   if (argc < 2) { usage(); return 2; }
   std::string cmd = argv[1];
   Args a = parse_args(argc, argv, 2);
+  if (a.has("--engram")) setenv("MACSEEK_ENGRAM", a.get("--engram").c_str(), 1);
   if (cmd == "tokenize") return cmd_tokenize(a);
   if (cmd == "detok") return cmd_detok(a);
   if (cmd == "chat-format") return cmd_chat_format(a);

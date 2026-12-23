@@ -8,8 +8,12 @@ constant uint q_iq1s_gridh[8192] __attribute__((aligned(16))) = {Q_IQ1S_GRID_HAL
 constant uint q_iq2xxs_gridh[1024] __attribute__((aligned(16))) = {Q_IQ2XXS_GRID_HALF_VALUES};
 constant uint q_iq2xs_gridh[2048] __attribute__((aligned(16))) = {Q_IQ2XS_GRID_HALF_VALUES};
 constant uint q_iq2s_gridh[4096] __attribute__((aligned(16))) = {Q_IQ2S_GRID_HALF_VALUES};
+constant uint q_iq3xxs_gridh[512] __attribute__((aligned(16))) = {Q_IQ3XXS_GRID_HALF_VALUES};
+constant uint q_iq3s_gridh[1024] __attribute__((aligned(16))) = {Q_IQ3S_GRID_HALF_VALUES};
 constant uint q_iq2_signh[512] __attribute__((aligned(16))) = {Q_IQ2_SIGNH_VALUES};
+constant uint q_q1_0_gridh[1024] __attribute__((aligned(16))) = {Q_Q1_0_GRID_HALF_VALUES};
 static inline uint4 q_tbl4(constant uint* t, uint i) { return ((constant uint4*)t)[i]; }
+static inline uint2 q_tbl2(constant uint* t, uint i) { return ((constant uint2*)t)[i]; }
 
 // 7-bit IQ2 sign index + parity -> 8 half sign-bit masks (4 x uint32), computed in registers (beats table lookup)
 static inline uint4 q_iq2_sign_mask4(uint s7) {

@@ -25,7 +25,8 @@ static const struct { GType t; TypeInfo i; } kTypes[] = {
     {GType::IQ4_XS, {"IQ4_XS", 256, 136}}, {GType::I8, {"I8", 1, 1}},        {GType::I16, {"I16", 1, 2}},
     {GType::I32, {"I32", 1, 4}},         {GType::I64, {"I64", 1, 8}},         {GType::F64, {"F64", 1, 8}},
     {GType::IQ1_M, {"IQ1_M", 256, 56}},  {GType::BF16, {"BF16", 1, 2}},       {GType::TQ1_0, {"TQ1_0", 256, 54}},
-    {GType::TQ2_0, {"TQ2_0", 256, 66}},  {GType::MXFP4, {"MXFP4", 32, 17}},
+    {GType::TQ2_0, {"TQ2_0", 256, 66}},  {GType::MXFP4, {"MXFP4", 32, 17}},  {GType::Q1_0, {"Q1_0", 128, 18}},
+    {GType::F8_E4M3, {"F8_E4M3", 1, 1}},
 };
 
 const TypeInfo* type_info(GType t) {

@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "core/env.hpp"
+#include "core/model_path.hpp"
 #include "core/timer.hpp"
 #include "gguf/gguf.hpp"
 #include "kernels/arch.hpp"
@@ -30,6 +31,8 @@ ModelOptions ModelOptions::from_env() {
   ModelOptions o;
   o.model_path = env_str("MACSEEK_MODEL", "");
   o.mmproj_path = env_str("MACSEEK_MMPROJ", "");
+  o.engram_path = env_str("MACSEEK_ENGRAM", "");
+  if (o.engram_path.empty()) o.engram_path = env_str("MACSEEK_ENGRAM_GGUF", "");
   o.arena_gb = env_f("MACSEEK_ARENA_GB", 0);
   o.max_chunk = (int)env_int("MACSEEK_CHUNK", 4096);
   o.actq_out = env_int("MACSEEK_ACTQ_OUT", env_int("MACSEEK_ACTQ", 0)) != 0;
@@ -312,7 +315,27 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     fprintf(stderr, "macseek: engram metadata invalid\n"); abort();
   }
   hasher_ = std::make_unique<EngramHasher>(ehp_.get());
-  ef_ = std::make_unique<EngramFetcher>(*g_);
+  if (g_->find("per_layer_token_embd.weight")) {
+    ef_ = std::make_unique<EngramFetcher>(*g_);
+  } else {
+    std::string ep = o.engram_path.empty() ? find_engram_path(g_->path(0)) : o.engram_path;
+    if (ep.empty() || !Gguf::exists(ep)) {
+      fprintf(stderr, "macseek: per_layer_token_embd.weight not in model GGUF and no external Engram GGUF found "
+                      "(place *Engram*.gguf next to the model or pass --engram / MACSEEK_ENGRAM)\n");
+      abort();
+    }
+    engram_g_ = std::make_unique<Gguf>(ep);
+    ef_ = std::make_unique<EngramFetcher>(*engram_g_);
+    if (o.verbose) fprintf(stderr, "macseek: external engram %s (%s)\n", ep.c_str(), type_name(ef_->type()));
+  }
+  if (!arch::engram_row_supported((int)ef_->type())) {
+    fprintf(stderr, "macseek: unsupported engram type %s (%d)\n", type_name(ef_->type()), (int)ef_->type());
+    abort();
+  }
+  if (!arch::embed_supported((int)te_->type())) {
+    fprintf(stderr, "macseek: unsupported token_embd type %s (%d)\n", type_name(te_->type()), (int)te_->type());
+    abort();
+  }
 
   // attention state
   attn::Options ao = attn::Options::from_env();

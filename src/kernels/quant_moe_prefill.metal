@@ -116,7 +116,8 @@ kernel void q_moe_mm_down(device const half* H [[buffer(0)]], device float* Z [[
 // much cheaper through the regular load path than through constant memory)
 struct QMoeTbl { device const uint2* g1; threadgroup const uint2* g2; };
 // tables: tbl = device copy (IQ1_S half grid 4096 uint2 | IQ2_XXS half grid 512 uint2 | IQ2_XS half grid 1024 uint2 |
-// IQ2_S half grid 2048 uint2). IQ2_XXS (4 KB) and IQ2_XS (8 KB) copy into TG memory; IQ1_S (32 KB) and IQ2_S (16 KB)
+// IQ2_S half grid 2048 uint2 | IQ3_XXS half grid 256 uint2 | IQ3_S half grid 512 uint2).
+// IQ2_XXS (4 KB), IQ2_XS (8 KB), IQ3_XXS (2 KB), and IQ3_S (4 KB) copy into TG memory; IQ1_S (32 KB) and IQ2_S (16 KB)
 // read directly from device memory (keeps TG memory at 16 B -> full occupancy).
 template <typename Q, int NSG>
 static inline QMoeTbl q_moe_tbl(device const uint2* tbl, threadgroup uint2* tgt, ushort sg, ushort lane) {
@@ -125,6 +126,12 @@ static inline QMoeTbl q_moe_tbl(device const uint2* tbl, threadgroup uint2* tgt,
     threadgroup_barrier(mem_flags::mem_threadgroup);
   } else if (is_same<Q, QB_IQ2XS>::value) {
     for (uint i = sg * 32 + lane; i < 1024; i += 32 * NSG) tgt[i] = tbl[4608 + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else if (is_same<Q, QB_IQ3XXS>::value) {
+    for (uint i = sg * 32 + lane; i < 256; i += 32 * NSG) tgt[i] = tbl[7680 + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else if (is_same<Q, QB_IQ3S>::value) {
+    for (uint i = sg * 32 + lane; i < 512; i += 32 * NSG) tgt[i] = tbl[7936 + i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   return QMoeTbl{tbl, tgt};
@@ -237,6 +244,63 @@ template <int NG> struct QDeqq<QB_IQ2S, NG> {
         const half4 hv = as_type<half4>(as_type<ushort4>(e) ^ ((ushort4(sb) << ushort4(15, 14, 13, 12)) & ushort4(0x8000u)));
         out[g2 + h] = half4((h == 0 ? db0 : db1) * float4(hv));
       }
+    }
+  }
+};
+
+template <int NG> struct QDeqq<QB_IQ3XXS, NG> {
+  static inline void run(device const uchar* row, uint k0, uint q, thread half4* out, thread const QMoeTbl& tb) {
+    for (int g2 = 0; g2 < NG; g2 += 2) {
+      const uint k = k0 + 16 * g2;
+      device const uchar* b = row + (ulong)(k >> 8) * 98;
+      const uint ib = (k >> 5) & 7;
+      const uint aux = q_ld32(b + 66 + 4 * ib);
+      const float db = q_ldh(b) * (0.5f + float(aux >> 28)) * 0.5f;
+      for (int h = 0; h < 2 && g2 + h < NG; h++) {
+        const uint gq = 2 * h + (q >> 1);
+        const uint q4 = 2 * gq + (q & 1);
+        const uint gidx = b[2 + 8 * ib + q4];
+        const uint s7 = (aux >> (7 * gq)) & 127u;
+        const ushort sb = ushort(((s7 | ((popcount(s7) & 1u) << 7)) >> (4 * (q & 1))) & 15u);
+        const uint2 e = tb.g2[gidx];
+        const half4 hv = as_type<half4>(as_type<ushort4>(e) ^ ((ushort4(sb) << ushort4(15, 14, 13, 12)) & ushort4(0x8000u)));
+        out[g2 + h] = half4(db * float4(hv));
+      }
+    }
+  }
+};
+template <int NG> struct QDeqq<QB_IQ3S, NG> {
+  static inline void run(device const uchar* row, uint k0, uint q, thread half4* out, thread const QMoeTbl& tb) {
+    for (int g2 = 0; g2 < NG; g2 += 2) {
+      const uint k = k0 + 16 * g2;
+      device const uchar* b = row + (ulong)(k >> 8) * 110;
+      const uint ib = (k >> 5) & 7;
+      const uint sc4 = (uint(b[106 + (ib >> 1)]) >> (4 * (ib & 1))) & 0xFu;
+      const float db = q_ldh(b) * float(1u + 2u * sc4) * 0.25f;
+      const uint qh = b[66 + ib];
+      const uint sg4 = q_ld32(b + 74 + 4 * ib);
+      for (int h = 0; h < 2 && g2 + h < NG; h++) {
+        const uint gq = 2 * h + (q >> 1);
+        const uint q4 = 2 * gq + (q & 1);
+        const uint idx = uint(b[2 + 8 * ib + q4]) | (((qh >> q4) & 1u) << 8);
+        const ushort sb = ushort((sg4 >> (8 * gq + 4 * (q & 1))) & 15u);
+        const uint2 e = tb.g2[idx];
+        const half4 hv = as_type<half4>(as_type<ushort4>(e) ^ ((ushort4(sb) << ushort4(15, 14, 13, 12)) & ushort4(0x8000u)));
+        out[g2 + h] = half4(db * float4(hv));
+      }
+    }
+  }
+};
+template <int NG> struct QDeqq<QB_Q1_0, NG> {
+  static inline void run(device const uchar* row, uint k0, uint q, thread half4* out, thread const QMoeTbl& tb) {
+    (void)tb;
+    device const uchar* b = row + (ulong)(k0 >> 7) * 18;
+    const ushort4 dh = as_type<ushort4>(half4(as_type<half>(q_ld16(b))));
+    const uint kb = k0 & 127u;
+    for (int g = 0; g < NG; g++) {
+      const uint k = kb + 16 * g + 4 * q;
+      const ushort nq = ushort(~(uint(b[2 + (k >> 3)]) >> (k & 4)));
+      out[g] = as_type<half4>(dh ^ ((ushort4(nq) << ushort4(15, 14, 13, 12)) & ushort4(0x8000u)));
     }
   }
 };
@@ -396,14 +460,18 @@ Q_MOER_ALL(QB_IQ1M, "iq1_m")
 Q_MOER_ALL(QB_IQ2XXS, "iq2_xxs")
 Q_MOER_ALL(QB_IQ2XS, "iq2_xs")
 Q_MOER_ALL(QB_IQ2S, "iq2_s")
+Q_MOER_ALL(QB_IQ3XXS, "iq3_xxs")
+Q_MOER_ALL(QB_IQ3S, "iq3_s")
 Q_MOER_ALL(QB_Q2K, "q2_k")
 Q_MOER_ALL(QB_Q3K, "q3_k")
 Q_MOER_ALL(QB_Q4K, "q4_k")
 Q_MOER_ALL(QB_MXFP4, "mxfp4")
+Q_MOER_ALL(QB_Q1_0, "q1_0")
 // shared expert through the grouped kernels (MACSEEK_MOEP_SHDENSE=0)
 Q_MOER_GU(QB_Q5K, "q5_k", 32, 32, 32, 4) Q_MOER_DN(QB_Q5K, "q5_k", 32, 64, 32, 4)
 Q_MOER_GU(QB_Q6K, "q6_k", 32, 32, 32, 4) Q_MOER_DN(QB_Q6K, "q6_k", 32, 64, 32, 4)
 Q_MOER_GU(QB_Q8_0, "q8_0", 32, 32, 32, 4) Q_MOER_DN(QB_Q8_0, "q8_0", 32, 64, 32, 4)
+Q_MOER_GU(QB_BF16, "bf16", 32, 32, 32, 4) Q_MOER_DN(QB_BF16, "bf16", 32, 64, 32, 4)
 
 
 kernel void q_moe_reduce(device const float* Z [[buffer(0)]], device float* Y [[buffer(1)]],
@@ -435,10 +503,14 @@ Q_MOEP_INST(QB_IQ1M, "iq1_m")
 Q_MOEP_INST(QB_IQ2XXS, "iq2_xxs")
 Q_MOEP_INST(QB_IQ2XS, "iq2_xs")
 Q_MOEP_INST(QB_IQ2S, "iq2_s")
+Q_MOEP_INST(QB_IQ3XXS, "iq3_xxs")
+Q_MOEP_INST(QB_IQ3S, "iq3_s")
 Q_MOEP_INST(QB_Q2K, "q2_k")
 Q_MOEP_INST(QB_Q3K, "q3_k")
 Q_MOEP_INST(QB_Q4K, "q4_k")
 Q_MOEP_INST(QB_Q5K, "q5_k")
 Q_MOEP_INST(QB_Q6K, "q6_k")
 Q_MOEP_INST(QB_Q8_0, "q8_0")
+Q_MOEP_INST(QB_BF16, "bf16")
 Q_MOEP_INST(QB_MXFP4, "mxfp4")
+Q_MOEP_INST(QB_Q1_0, "q1_0")

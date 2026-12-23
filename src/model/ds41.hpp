@@ -21,6 +21,7 @@ namespace ms::ds41 {
 struct ModelOptions {
   std::string model_path;      // any split; "" = Gguf::default_model_path()
   std::string mmproj_path;     // optional vision projector GGUF; "" = auto-discover mmproj*.gguf next to model_path
+  std::string engram_path;     // optional standalone Engram GGUF; "" = auto-discover *Engram*.gguf if absent from model
   double arena_gb = 0;         // expert arena; 0 = auto (memguard, <= 40 GiB). env MACSEEK_ARENA_GB
   int max_chunk = 4096;        // prefill chunk (<= attn max_chunk)
   int max_logits_rows = 1024;  // rows of full logits a prefill call may return
@@ -138,6 +139,7 @@ class Model {
                   TopKOut* topk_out = nullptr, int topk_k = 0,
                   const VlSpan* vl_spans = nullptr, int n_vl_spans = 0, int chunk_offset = 0);
   std::unique_ptr<Gguf> g_;
+  std::unique_ptr<Gguf> engram_g_;  // optional external Engram GGUF (must outlive ef_)
   std::unique_ptr<Weights> w_;
   std::unique_ptr<TokenEmbd> te_;
   std::unique_ptr<ExpertCache> cache_;

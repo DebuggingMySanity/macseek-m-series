@@ -13,6 +13,8 @@ iq1s = table('iq1s_grid'); assert len(iq1s) == 2048
 iq2xxs = table('iq2xxs_grid'); assert len(iq2xxs) == 256
 iq2xs = table('iq2xs_grid'); assert len(iq2xs) == 512
 iq2s = table('iq2s_grid'); assert len(iq2s) == 1024
+iq3xxs = table('iq3xxs_grid'); assert len(iq3xxs) == 256
+iq3s = table('iq3s_grid'); assert len(iq3s) == 512
 ksigns = table('ksigns_iq2xs'); assert len(ksigns) == 128
 # derived: byte mask (0xFF where the sign bit is set) for each 7-bit sign index (parity bit included by ksigns)
 signmask = []
@@ -39,6 +41,10 @@ with open(sys.argv[2], 'w') as f:
     f.write('#define Q_IQ2XS_GRID_VALUES \\\n  ' + fmt(iq2xs, 16) + '\n\n')
     f.write('// IQ2_S: 1024 entries, 8 x uint8 in {8,25,43} per entry\n')
     f.write('#define Q_IQ2S_GRID_VALUES \\\n  ' + fmt(iq2s, 16) + '\n\n')
+    f.write('// IQ3_XXS: 256 entries, 4 x uint8 in {4,12,20,28,36,44,52,62} per entry\n')
+    f.write('#define Q_IQ3XXS_GRID_VALUES \\\n  ' + fmt(iq3xxs, 8) + '\n\n')
+    f.write('// IQ3_S: 512 entries, 4 x uint8 in {4,12,20,28,36,44,52,60} per entry\n')
+    f.write('#define Q_IQ3S_GRID_VALUES \\\n  ' + fmt(iq3s, 8) + '\n\n')
     f.write('// ksigns_iq2xs: 7-bit index -> 8 sign bits (bit 7 = parity)\n')
     f.write('#define Q_KSIGNS_IQ2XS_VALUES \\\n  ' + fmt(ksigns, 2) + '\n\n')
     f.write('// derived: 7-bit sign index -> 8 byte masks (0xFF = negate element j)\n')
@@ -72,10 +78,30 @@ with open(sys.argv[2], 'w') as f:
     f.write('\n// derived: IQ2_S grid as half values, 4 x uint32 (= 8 halfs) per entry (16 KB)\n')
     f.write('#define Q_IQ2S_GRID_HALF_VALUES \\\n  ' + fmt(words, 8) + '\n')
     words = []
+    for v in iq3xxs:
+        b = [(v >> (8 * j)) & 0xff for j in range(4)]
+        for i in range(2): words.append(h(b[2 * i]) | (h(b[2 * i + 1]) << 16))
+    f.write('\n// derived: IQ3_XXS grid as half values, 2 x uint32 (= 4 halfs) per entry (2 KB)\n')
+    f.write('#define Q_IQ3XXS_GRID_HALF_VALUES \\\n  ' + fmt(words, 8) + '\n')
+    words = []
+    for v in iq3s:
+        b = [(v >> (8 * j)) & 0xff for j in range(4)]
+        for i in range(2): words.append(h(b[2 * i]) | (h(b[2 * i + 1]) << 16))
+    f.write('\n// derived: IQ3_S grid as half values, 2 x uint32 (= 4 halfs) per entry (4 KB)\n')
+    f.write('#define Q_IQ3S_GRID_HALF_VALUES \\\n  ' + fmt(words, 8) + '\n')
+    words = []
     for sg in ksigns:
         for i in range(4):
             w = (0x8000 if sg & (1 << (2 * i)) else 0) | (0x80000000 if sg & (1 << (2 * i + 1)) else 0)
             words.append(w)
     f.write('\n// derived: 7-bit sign index -> half sign-bit masks (4 x uint32 = 8 halfs)\n')
     f.write('#define Q_IQ2_SIGNH_VALUES \\\n  ' + fmt(words, 8) + '\n')
+    words = []
+    for q in range(256):
+        for i in range(4):
+            h0 = 0x3C00 if (q >> (2 * i)) & 1 else 0xBC00
+            h1 = 0x3C00 if (q >> (2 * i + 1)) & 1 else 0xBC00
+            words.append(h0 | (h1 << 16))
+    f.write('\n// derived: Q1_0 8-bit byte -> 8 half weights (+1.0h / -1.0h), 4 x uint32 per entry (4 KB)\n')
+    f.write('#define Q_Q1_0_GRID_HALF_VALUES \\\n  ' + fmt(words, 8) + '\n')
 print('ok')

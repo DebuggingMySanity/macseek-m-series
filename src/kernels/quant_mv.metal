@@ -67,7 +67,10 @@ Q_MV_INST(QB_IQ1M, "iq1_m")
 Q_MV_INST(QB_IQ2XXS, "iq2_xxs")
 Q_MV_INST(QB_IQ2XS, "iq2_xs")
 Q_MV_INST(QB_IQ2S, "iq2_s")
+Q_MV_INST(QB_IQ3XXS, "iq3_xxs")
+Q_MV_INST(QB_IQ3S, "iq3_s")
 Q_MV_INST(QB_MXFP4, "mxfp4")
+Q_MV_INST(QB_Q1_0, "q1_0")
 
 // ---------------- decode matvec with the input RMSNorm fused into the x loads ----------------
 // y = W . (x * rsqrt(mean(x^2) + eps) * nw)   (decode q_a_norm -> attn_q_b / indexer q_b).
@@ -238,7 +241,10 @@ Q_MVN_INST(QB_IQ1M, "iq1_m")
 Q_MVN_INST(QB_IQ2XXS, "iq2_xxs")
 Q_MVN_INST(QB_IQ2XS, "iq2_xs")
 Q_MVN_INST(QB_IQ2S, "iq2_s")
+Q_MVN_INST(QB_IQ3XXS, "iq3_xxs")
+Q_MVN_INST(QB_IQ3S, "iq3_s")
 Q_MVN_INST(QB_MXFP4, "mxfp4")
+Q_MVN_INST(QB_Q1_0, "q1_0")
 
 // ---------------- exact multi-token decode matvec (bit-identical to q_mv for each token t < a.n) ----------------
 // Virtual-ks + F32 threadgroup x-staging: each simdgroup owns NR rows, replays all a.ksplit splits in exact q_mv

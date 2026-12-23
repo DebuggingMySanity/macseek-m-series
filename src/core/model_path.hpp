@@ -25,23 +25,32 @@ inline std::string hf_hub_dir() {
 }
 
 // Find the first split ("*-00001-of-*.gguf", else any non-mmproj/non-dspark "*.gguf") inside `dir`.
+// Non-Engram single files are preferred over "*Engram*" files so colocated standalone Engram tables
+// aren't picked ahead of the main model, while integrated single-file models (e.g. "*-IQ2_XXS-Engram-Q3_K.gguf")
+// still work when no separate main model file is present.
 inline std::string find_split1_in_dir(const std::string& dir) {
   DIR* d = opendir(dir.c_str());
   if (!d) return "";
-  std::vector<std::string> split1, any;
+  std::vector<std::string> split1, any, any_engram;
   while (dirent* ent = readdir(d)) {
     std::string n = ent->d_name;
     if (n.size() < 6 || n.substr(n.size() - 5) != ".gguf") continue;
     if (n.find("-00001-of-") != std::string::npos) split1.push_back(n);
     else if (n.find("mmproj") == std::string::npos && n.find("DSpark") == std::string::npos &&
-             n.find("dspark") == std::string::npos)
-      any.push_back(n);
+             n.find("dspark") == std::string::npos) {
+      std::string lo = n;
+      for (char& c : lo) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+      if (lo.find("engram") != std::string::npos) any_engram.push_back(n);
+      else any.push_back(n);
+    }
   }
   closedir(d);
   std::sort(split1.begin(), split1.end());
   if (!split1.empty()) return dir + "/" + split1[0];
   std::sort(any.begin(), any.end());
   if (!any.empty()) return dir + "/" + any[0];
+  std::sort(any_engram.begin(), any_engram.end());
+  if (!any_engram.empty()) return dir + "/" + any_engram[0];
   return "";
 }
 
@@ -109,6 +118,53 @@ inline std::string default_model_split1() {
     closedir(dir);
   }
   return pinned + "/" + kModelSplit1;  // not found: callers report the missing file
+}
+
+inline std::string find_engram_in_dir(const std::string& dir, const std::string& skip_name = "") {
+  DIR* d = opendir(dir.c_str());
+  if (!d) return "";
+  std::vector<std::string> hits;
+  while (dirent* ent = readdir(d)) {
+    std::string n = ent->d_name;
+    if (n == skip_name || n.size() < 6 || n.substr(n.size() - 5) != ".gguf") continue;
+    std::string lo = n;
+    for (char& c : lo) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    if (lo.find("engram") != std::string::npos && lo.find("-0000") == std::string::npos) hits.push_back(n);
+  }
+  closedir(d);
+  std::sort(hits.begin(), hits.end());
+  return hits.empty() ? "" : dir + "/" + hits[0];
+}
+
+// Discover an external standalone Engram GGUF (e.g. ISTA-DASLab DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf)
+// next to `model_path` or in an adjacent `engram/` folder.
+inline std::string find_engram_path(const std::string& model_path) {
+  if (const char* e = getenv("MACSEEK_ENGRAM"); e && *e) return e;
+  if (const char* e = getenv("MACSEEK_ENGRAM_GGUF"); e && *e) return e;
+  size_t sl = model_path.rfind('/');
+  const std::string model_base = sl == std::string::npos ? model_path : model_path.substr(sl + 1);
+  auto probe = [&](const std::string& dir) -> std::string {
+    if (std::string p = find_engram_in_dir(dir, model_base); !p.empty()) return p;
+    if (std::string p = find_engram_in_dir(dir + "/engram", model_base); !p.empty()) return p;
+    return "";
+  };
+  if (const char* e = getenv("MACSEEK_MODEL_DIR"); e && *e) {
+    if (std::string p = probe(e); !p.empty()) return p;
+  }
+  std::string dir = (sl == std::string::npos) ? "." : (sl == 0 ? "/" : model_path.substr(0, sl));
+  if (std::string p = probe(dir); !p.empty()) return p;
+  if (dir == ".") {
+    if (std::string p = probe(".."); !p.empty()) return p;
+  } else {
+    size_t sl2 = dir.rfind('/');
+    if (sl2 != std::string::npos) {
+      std::string parent = sl2 == 0 ? "/" : dir.substr(0, sl2);
+      if (std::string p = probe(parent); !p.empty()) return p;
+    } else if (dir != "/" && dir != "..") {
+      if (std::string p = probe("."); !p.empty()) return p;
+    }
+  }
+  return "";
 }
 
 inline std::string default_model_dir() {

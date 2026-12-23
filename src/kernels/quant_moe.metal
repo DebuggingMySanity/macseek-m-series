@@ -40,7 +40,8 @@ static inline void q_gu_rows(device const uchar* G, device const uchar* U, uint 
   for (uint ib = kk * BPI + slot; ib < nb; ib += ks * BPI) {
     float4 xr[Q::X4];
     Q::load_x(x + ib * Q::QK, sub, xr);
-    if constexpr (is_same<Q, QB_IQ2S>::value) {
+    if constexpr (is_same<Q, QB_IQ2S>::value || is_same<Q, QB_IQ3XXS>::value ||
+                  is_same<Q, QB_IQ3S>::value || is_same<Q, QB_Q1_0>::value) {
       typename Q::RawHdr hg[NR], hu[NR];
       _Pragma("unroll") for (int r = 0; r < NR; r++) {
         const ulong off = (ulong)min(row0 + r, rows - 1) * row_bytes + ib * Q::BB;
@@ -289,10 +290,13 @@ Q_MOE_R_ALL(QB_IQ1M, "iq1_m")
 Q_MOE_R_ALL(QB_IQ2XXS, "iq2_xxs")
 Q_MOE_R_ALL(QB_IQ2XS, "iq2_xs")
 Q_MOE_R_ALL(QB_IQ2S, "iq2_s")
+Q_MOE_R_ALL(QB_IQ3XXS, "iq3_xxs")
+Q_MOE_R_ALL(QB_IQ3S, "iq3_s")
 Q_MOE_R_ALL(QB_Q2K, "q2_k")
 Q_MOE_R_ALL(QB_Q3K, "q3_k")
 Q_MOE_R_ALL(QB_Q4K, "q4_k")
 Q_MOE_R_ALL(QB_MXFP4, "mxfp4")
+Q_MOE_R_ALL(QB_Q1_0, "q1_0")
 
 #define Q_MOE_S_INST1(QS, name, NR)                                                                                \
   template [[host_name("q_moe_gu_s_" name "_r" #NR)]] kernel void q_moe_gu_s<QS, NR>(                              \
@@ -306,6 +310,7 @@ Q_MOE_R_ALL(QB_MXFP4, "mxfp4")
 Q_MOE_S_ALL(QB_Q5K, "q5_k")
 Q_MOE_S_ALL(QB_Q6K, "q6_k")
 Q_MOE_S_ALL(QB_Q8_0, "q8_0")
+Q_MOE_S_ALL(QB_BF16, "bf16")
 
 // ---------------- exact multi-token MoE verify kernels (n <= 8, bit-identical to n=1 decode) ----------------
 struct QDecUniqueGu {
@@ -680,6 +685,7 @@ kernel void q_moe_down_t_r_b(device const float* h [[buffer(0)]], device float* 
 Q_MOE_SB_ALL(QB_Q5K, "q5_k")
 Q_MOE_SB_ALL(QB_Q6K, "q6_k")
 Q_MOE_SB_ALL(QB_Q8_0, "q8_0")
+Q_MOE_SB_ALL(QB_BF16, "bf16")
 
 #define Q_MOE_RB_ALL(QR, name)                                                                                     \
   template [[host_name("q_moe_gu_t_r_2d_" name "_r2")]] kernel void q_moe_gu_t_r_2d<QR, 2>(                        \
@@ -709,7 +715,10 @@ Q_MOE_RB_ALL(QB_IQ1M, "iq1_m")
 Q_MOE_RB_ALL(QB_IQ2XXS, "iq2_xxs")
 Q_MOE_RB_ALL(QB_IQ2XS, "iq2_xs")
 Q_MOE_RB_ALL(QB_IQ2S, "iq2_s")
+Q_MOE_RB_ALL(QB_IQ3XXS, "iq3_xxs")
+Q_MOE_RB_ALL(QB_IQ3S, "iq3_s")
 Q_MOE_RB_ALL(QB_Q2K, "q2_k")
 Q_MOE_RB_ALL(QB_Q3K, "q3_k")
 Q_MOE_RB_ALL(QB_Q4K, "q4_k")
 Q_MOE_RB_ALL(QB_MXFP4, "mxfp4")
+Q_MOE_RB_ALL(QB_Q1_0, "q1_0")
