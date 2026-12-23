@@ -142,12 +142,17 @@ inline std::string find_engram_path(const std::string& model_path) {
     if (std::string p = probe(e); !p.empty()) return p;
   }
   size_t sl = model_path.rfind('/');
-  if (sl != std::string::npos) {
-    std::string dir = model_path.substr(0, sl);
-    if (std::string p = probe(dir); !p.empty()) return p;
+  std::string dir = (sl == std::string::npos) ? "." : (sl == 0 ? "/" : model_path.substr(0, sl));
+  if (std::string p = probe(dir); !p.empty()) return p;
+  if (dir == ".") {
+    if (std::string p = probe(".."); !p.empty()) return p;
+  } else {
     size_t sl2 = dir.rfind('/');
     if (sl2 != std::string::npos) {
-      if (std::string p = probe(dir.substr(0, sl2)); !p.empty()) return p;
+      std::string parent = sl2 == 0 ? "/" : dir.substr(0, sl2);
+      if (std::string p = probe(parent); !p.empty()) return p;
+    } else if (dir != "/" && dir != "..") {
+      if (std::string p = probe("."); !p.empty()) return p;
     }
   }
   return "";

@@ -270,7 +270,7 @@ int main() {
     bool disc_ok = true;
     // With only engram/ subdir present: find_split1_in_dir picks main_split, find_engram_path picks engram/*.gguf
     disc_ok &= (find_split1_in_dir(tmp.string()) == main_split.string());
-    if (!getenv("MACSEEK_ENGRAM") && !getenv("MACSEEK_ENGRAM_GGUF")) {
+    if (!getenv("MACSEEK_ENGRAM") && !getenv("MACSEEK_ENGRAM_GGUF") && !getenv("MACSEEK_MODEL_DIR")) {
       disc_ok &= (find_engram_path(main_split.string()) == sub_engram.string());
       // Same-dir Engram takes precedence over engram/ subdir, and find_split1_in_dir ignores Engram-* when single-file
       touch(dir_engram);
@@ -279,6 +279,13 @@ int main() {
       const fs::path single_main = tmp / "Model-Q1_0.gguf";
       touch(single_main);
       disc_ok &= (find_split1_in_dir(tmp.string()) == single_main.string());
+      // Basename-only model path ("Model-Q1_0.gguf") must probe "." (and "./engram") just like "./Model-Q1_0.gguf"
+      const fs::path orig_cwd = fs::current_path(ec);
+      fs::current_path(tmp, ec);
+      disc_ok &= (find_engram_path("Model-Q1_0.gguf") == "./Model-Engram-Q4_K.gguf");
+      fs::remove(dir_engram, ec);
+      disc_ok &= (find_engram_path("Model-Q1_0.gguf") == "./engram/Model-Engram-IQ4_NL.gguf");
+      fs::current_path(orig_cwd, ec);
     }
     fs::remove_all(tmp, ec);
     printf("  %-44s %s\n", "find_engram_path / find_split1_in_dir", disc_ok ? "ok" : "FAIL");
