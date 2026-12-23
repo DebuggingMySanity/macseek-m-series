@@ -12,6 +12,8 @@ namespace ms::q {
 struct MvCfg { int nr = 0, rsg = 0, ks = 0; };
 
 bool matvec_supported(QType t);
+bool moe_routed_supported(QType t);
+bool moe_shared_supported(QType t);
 
 // Launch shape encode_matvec would use for this matrix (auto table + MACSEEK_MV_* overrides): splitting a matrix into
 // row chunks that all use this shape (chunk rows a multiple of nr*rsg) gives bit-identical rows.

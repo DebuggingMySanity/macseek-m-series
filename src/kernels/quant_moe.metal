@@ -40,10 +40,23 @@ static inline void q_gu_rows(device const uchar* G, device const uchar* U, uint 
   for (uint ib = kk * BPI + slot; ib < nb; ib += ks * BPI) {
     float4 xr[Q::X4];
     Q::load_x(x + ib * Q::QK, sub, xr);
-    for (int r = 0; r < NR; r++) {
-      const ulong off = (ulong)min(row0 + r, rows - 1) * row_bytes + ib * Q::BB;
-      ag[r] += Q::dot(G + off, sub, xr);
-      au[r] += Q::dot(U + off, sub, xr);
+    if constexpr (is_same<Q, QB_IQ2S>::value) {
+      typename Q::RawHdr hg[NR], hu[NR];
+      _Pragma("unroll") for (int r = 0; r < NR; r++) {
+        const ulong off = (ulong)min(row0 + r, rows - 1) * row_bytes + ib * Q::BB;
+        hg[r] = Q::load_raw(G + off, sub);
+        hu[r] = Q::load_raw(U + off, sub);
+      }
+      _Pragma("unroll") for (int r = 0; r < NR; r++) {
+        ag[r] += Q::dot_raw(hg[r], sub, xr);
+        au[r] += Q::dot_raw(hu[r], sub, xr);
+      }
+    } else {
+      for (int r = 0; r < NR; r++) {
+        const ulong off = (ulong)min(row0 + r, rows - 1) * row_bytes + ib * Q::BB;
+        ag[r] += Q::dot(G + off, sub, xr);
+        au[r] += Q::dot(U + off, sub, xr);
+      }
     }
   }
   for (int r = 0; r < NR; r++) { ag[r] = simd_sum(ag[r]); au[r] = simd_sum(au[r]); }
@@ -146,8 +159,15 @@ kernel void q_moe_down_r(device const float* h [[buffer(0)]], device float* y [[
     device const uchar* D = q_pick6(e, d0, d1, d2, d3, d4, d5);
     float4 xr[QR::X4];
     QR::load_x(h + e * a.inter + ib * QR::QK, sub, xr);
-    for (int r = 0; r < NR; r++)
-      acc[r] += QR::dot(D + (ulong)min(row0 + r, a.dim - 1) * a.rb_d_r + ib * QR::BB, sub, xr);
+    if constexpr (QR::HAS_RAW_HDR) {
+      typename QR::RawHdr rh[NR];
+      _Pragma("unroll") for (int r = 0; r < NR; r++)
+        rh[r] = QR::load_raw(D + (ulong)min(row0 + r, a.dim - 1) * a.rb_d_r + ib * QR::BB, sub);
+      _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r] += QR::dot_raw(rh[r], sub, xr);
+    } else {
+      for (int r = 0; r < NR; r++)
+        acc[r] += QR::dot(D + (ulong)min(row0 + r, a.dim - 1) * a.rb_d_r + ib * QR::BB, sub, xr);
+    }
     ib += step;
     if (ib >= nb) { ib -= nb; e++; }
   }
@@ -268,6 +288,7 @@ Q_MOE_R_ALL(QB_IQ1S, "iq1_s")
 Q_MOE_R_ALL(QB_IQ1M, "iq1_m")
 Q_MOE_R_ALL(QB_IQ2XXS, "iq2_xxs")
 Q_MOE_R_ALL(QB_IQ2XS, "iq2_xs")
+Q_MOE_R_ALL(QB_IQ2S, "iq2_s")
 Q_MOE_R_ALL(QB_Q2K, "q2_k")
 Q_MOE_R_ALL(QB_Q3K, "q3_k")
 Q_MOE_R_ALL(QB_Q4K, "q4_k")
@@ -687,6 +708,7 @@ Q_MOE_RB_ALL(QB_IQ1S, "iq1_s")
 Q_MOE_RB_ALL(QB_IQ1M, "iq1_m")
 Q_MOE_RB_ALL(QB_IQ2XXS, "iq2_xxs")
 Q_MOE_RB_ALL(QB_IQ2XS, "iq2_xs")
+Q_MOE_RB_ALL(QB_IQ2S, "iq2_s")
 Q_MOE_RB_ALL(QB_Q2K, "q2_k")
 Q_MOE_RB_ALL(QB_Q3K, "q3_k")
 Q_MOE_RB_ALL(QB_Q4K, "q4_k")

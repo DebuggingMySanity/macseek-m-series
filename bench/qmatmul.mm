@@ -222,6 +222,10 @@ int main(int argc, char** argv) {
   if (real) {  // bench_qmatmul --moe --real [--n 4096] [--group 64] [--zipf 0.8] [--types all|iq1|iq2] [--reps 3]
     if (rtypes == "all" || rtypes == "iq1") bench_moe_real(peak, rn, rgroup, zs, QType::IQ1_S, QType::IQ1_S, QType::Q6_K, reps);
     if (rtypes == "all" || rtypes == "iq2") bench_moe_real(peak, rn, rgroup, zs, QType::IQ2_XXS, QType::IQ2_XXS, QType::Q8_0, reps);
+    if (rtypes == "all" || rtypes == "iq2s") {
+      bench_moe_real(peak, rn, rgroup, zs, QType::IQ2_XXS, QType::IQ2_S, QType::Q8_0, reps);
+      bench_moe_real(peak, rn, rgroup, zs, QType::IQ2_S, QType::IQ2_S, QType::Q5_K, reps);
+    }
     return 0;
   }
   if (moe) { bench_moe(peak); return 0; }
@@ -230,7 +234,8 @@ int main(int argc, char** argv) {
       {QType::Q6_K, 32768, 1280, "attn_q_b"}, {QType::Q6_K, 5120, 8192, "attn_output_b"},
       {QType::Q5_K, 5120, 8192, "attn_output_b"}, {QType::Q6_K, 1280, 5120, "attn_q_a"},
       {QType::Q8_0, 2304, 5120, "shexp gate/up"}, {QType::IQ1_S, 2304, 5120, "exp gate/up"},
-      {QType::IQ2_XXS, 5120, 2304, "exp down"}, {QType::BF16, 4096, 1280, "indexer q_b"},
+      {QType::IQ2_XXS, 5120, 2304, "exp down"}, {QType::IQ2_S, 5120, 2304, "exp down"},
+      {QType::BF16, 4096, 1280, "indexer q_b"},
       {QType::F16, 8192, 4096, "f16 synthetic"},
   };
   const int ns[] = {32, 128, 512, 2048, 4096};

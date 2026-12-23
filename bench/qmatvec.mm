@@ -39,7 +39,8 @@ static int bench_moe(double bw, int reps) {
   const Combo combos[] = {{QType::IQ1_S, QType::IQ1_S, QType::Q6_K}, {QType::IQ1_S, QType::IQ2_XXS, QType::Q8_0},
                           {QType::IQ1_S, QType::IQ2_XXS, QType::Q6_K}, {QType::IQ2_XXS, QType::IQ2_XXS, QType::Q6_K},
                           {QType::IQ1_M, QType::IQ1_M, QType::Q5_K}, {QType::IQ2_XXS, QType::IQ1_M, QType::Q5_K},
-                          {QType::IQ2_XS, QType::IQ1_M, QType::Q5_K}, {QType::IQ2_XS, QType::IQ2_XS, QType::Q5_K}};
+                          {QType::IQ2_XS, QType::IQ1_M, QType::Q5_K}, {QType::IQ2_XS, QType::IQ2_XS, QType::Q5_K},
+                          {QType::IQ2_XXS, QType::IQ2_S, QType::Q8_0}, {QType::IQ2_S, QType::IQ2_S, QType::Q5_K}};
   const int D = q::kExpertDim, I = q::kExpertInter;
   printf("MoE decode (6 routed + shared, 2 dispatches + barrier)\n");
   printf("%-8s %-8s %-6s %9s %8s %7s  %s\n", "gate/up", "down", "shared", "MB", "us", "GB/s", "%BW");
@@ -94,7 +95,8 @@ static int bench_moe_verify(double bw, int n, int reps) {
   printf("%-8s %-8s %-6s %8s %8s  %s\n", "gate/up", "down", "shared", "us/lay", "40L ms", "eff GB/s");
   struct Combo { QType gu, dn, sh; };
   const Combo combos[] = {{QType::IQ1_S, QType::IQ1_S, QType::Q6_K}, {QType::IQ1_S, QType::IQ2_XXS, QType::Q8_0},
-                          {QType::IQ2_XXS, QType::IQ2_XXS, QType::Q6_K}};
+                          {QType::IQ2_XXS, QType::IQ2_XXS, QType::Q6_K}, {QType::IQ2_XXS, QType::IQ2_S, QType::Q8_0},
+                          {QType::IQ2_S, QType::IQ2_S, QType::Q5_K}};
   for (const Combo& c : combos) {
     const size_t gu = q::row_bytes(c.gu, D) * I, dn = q::row_bytes(c.dn, I) * D;
     const size_t sgu = q::row_bytes(c.sh, D) * I, sdn = q::row_bytes(c.sh, I) * D;
@@ -187,6 +189,7 @@ int main(int argc, char** argv) {
       {QType::IQ1_M, 2304, 5120, 1, "exp gate/up"},  {QType::IQ1_M, 5120, 2304, 1, "exp down"},
       {QType::IQ2_XXS, 2304, 5120, 1, "exp gate/up"}, {QType::IQ2_XXS, 5120, 2304, 1, "exp down"},
       {QType::IQ2_XS, 2304, 5120, 1, "exp gate/up"}, {QType::IQ2_XS, 5120, 2304, 1, "exp down"},
+      {QType::IQ2_S, 2304, 5120, 1, "exp gate/up"},  {QType::IQ2_S, 5120, 2304, 1, "exp down"},
       {QType::Q5_K, 2304, 5120, 1, "shexp gate/up"}, {QType::Q5_K, 5120, 2304, 1, "shexp down"},
       {QType::Q6_K, 2304, 5120, 1, "shexp gate/up"}, {QType::Q6_K, 5120, 2304, 1, "shexp down"},
       {QType::Q8_0, 2304, 5120, 1, "shexp gate/up"}, {QType::Q8_0, 5120, 2304, 1, "shexp down"},
@@ -196,6 +199,7 @@ int main(int argc, char** argv) {
       {QType::BF16, 512, 5120, 1, "compressor_kv"},  {QType::BF16, 4096, 1280, 1, "indexer q_b"},
       {QType::F16, 5120, 5120, 1, "f16 synthetic"},
       {QType::IQ1_S, 32768, 5120, 1, "big synthetic"}, {QType::IQ2_XXS, 32768, 5120, 1, "big synthetic"},
+      {QType::IQ2_S, 32768, 5120, 1, "big synthetic"},
   };
   if (moe) return bench_moe(bw, reps);
   if (moe_v) return bench_moe_verify(bw, n, reps);

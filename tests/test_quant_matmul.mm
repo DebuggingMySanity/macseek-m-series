@@ -20,6 +20,7 @@ int main() {
       {QType::Q6_K, 640, 8192, 40, false, "attn_out_b"},  {QType::IQ1_S, 2304, 5120, 50, false, "exp gate"},
       {QType::IQ2_XXS, 5120, 2304, 37, true, "exp down"}, {QType::IQ1_S, 300, 2304, 129, false, "odd rows"},
       {QType::IQ1_M, 2304, 5120, 64, false, "iq1m gate"}, {QType::IQ2_XS, 5120, 2304, 48, true, "iq2xs down"},
+      {QType::IQ2_S, 2304, 5120, 64, false, "iq2s gate"}, {QType::IQ2_S, 5120, 2304, 48, true, "iq2s down"},
       {QType::Q2_K, 2304, 5120, 64, false, "q2k gate"},   {QType::Q3_K, 5120, 2304, 48, true, "q3k down"},
       {QType::Q4_K, 5120, 2304, 77, false, "q4k down"},
       {QType::MXFP4, 2304, 5120, 64, false, "mxfp4 gate"}, {QType::MXFP4, 5120, 2304, 77, true, "mxfp4 down"},

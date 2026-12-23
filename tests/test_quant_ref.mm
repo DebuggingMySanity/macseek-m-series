@@ -93,7 +93,7 @@ int main() {
   printf("random blocks:\n");
   const QType types[] = {QType::F32, QType::F16, QType::BF16, QType::Q8_0, QType::Q2_K, QType::Q3_K, QType::Q4_K,
                          QType::Q5_K, QType::Q6_K, QType::IQ1_S, QType::IQ1_M, QType::IQ2_XXS, QType::IQ2_XS,
-                         QType::IQ4_NL, QType::MXFP4};
+                         QType::IQ2_S, QType::IQ4_NL, QType::MXFP4};
   for (QType t : types) {
     const int64_t n = 256 * 4096;
     auto blocks = ref::random_blocks(t, n, 1234 + (int)t);

@@ -406,6 +406,28 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
 
   // expert cache last: it takes what is left (unified GPU budget up to 60 GiB on 64 GiB M5 Pro)
   ExpertLayout layout = ExpertLayout::from_gguf(*g_);
+  for (int l = 0; l < layout.n_layers; l++) {
+    static const char* kMatName[3] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
+    for (int k = 0; k < 3; k++) {
+      GType gt = layout.layers[l].mat[k].type;
+      if (!q::moe_routed_supported((QType)(int)gt)) {
+        fprintf(stderr, "macseek: unsupported routed expert type %s (%d) on blk.%d.%s.weight\n",
+                type_name(gt), (int)gt, l, kMatName[k]);
+        abort();
+      }
+    }
+    if (layout.layers[l].mat[0].type != layout.layers[l].mat[1].type) {
+      fprintf(stderr, "macseek: mismatched routed gate/up types (%s vs %s) on blk.%d\n",
+              type_name(layout.layers[l].mat[0].type), type_name(layout.layers[l].mat[1].type), l);
+      abort();
+    }
+    const LayerW& L = P.L[l];
+    if (!q::moe_shared_supported(L.sh_gate.t) || L.sh_gate.t != L.sh_up.t || L.sh_gate.t != L.sh_down.t) {
+      fprintf(stderr, "macseek: unsupported/mismatched shared expert types (%s/%s/%s) on blk.%d\n",
+              q::type_name(L.sh_gate.t), q::type_name(L.sh_up.t), q::type_name(L.sh_down.t), l);
+      abort();
+    }
+  }
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
   const uint64_t planned = (uint64_t)(env_f("MACSEEK_PLANNED_GB", 2.0) * 1073741824.0);  // lazy prefill scratch + transients
   const uint64_t headroom = (uint64_t)(env_f("MACSEEK_HEADROOM_GB", 3.0) * 1073741824.0);

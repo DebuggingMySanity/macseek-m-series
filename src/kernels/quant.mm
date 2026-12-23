@@ -26,7 +26,7 @@ const char* kname(QType t) {
     case QType::Q2_K: return "q2_k"; case QType::Q3_K: return "q3_k"; case QType::Q4_K: return "q4_k";
     case QType::Q5_K: return "q5_k"; case QType::Q6_K: return "q6_k";
     case QType::IQ1_S: return "iq1_s"; case QType::IQ1_M: return "iq1_m";
-    case QType::IQ2_XXS: return "iq2_xxs"; case QType::IQ2_XS: return "iq2_xs";
+    case QType::IQ2_XXS: return "iq2_xxs"; case QType::IQ2_XS: return "iq2_xs"; case QType::IQ2_S: return "iq2_s";
     case QType::MXFP4: return "mxfp4";
     default: return nullptr;
   }
@@ -36,7 +36,7 @@ const char* kname(QType t) {
 int gpu_qk(QType t) { return block_elems(t) == 1 ? 256 : block_elems(t); }
 
 [[noreturn]] void die(const char* what, QType t, int rows, int cols) {
-  fprintf(stderr, "macseek quant: %s unsupported (type %s rows %d cols %d)\n", what, type_name(t), rows, cols);
+  fprintf(stderr, "macseek quant: %s unsupported (type %s[%d] rows %d cols %d)\n", what, type_name(t), (int)t, rows, cols);
   abort();
 }
 
@@ -45,6 +45,7 @@ int gpu_lpb(QType t) {
   switch (t) {
     case QType::F32: case QType::F16: case QType::BF16: return 32;
     case QType::Q4_0: case QType::Q8_0: case QType::MXFP4: return 4;
+    case QType::IQ2_S: return 8;
     default: return 16;
   }
 }
@@ -56,6 +57,10 @@ MvCfg auto_cfg(QType t, int rows, int cols) {
   MvCfg c;
   const int bpi = 32 / gpu_lpb(t);
   const int iters = (cols / gpu_qk(t) + bpi - 1) / bpi;
+  if (t == QType::IQ2_S) {  // LPB=8: nr=2 keeps occupancy high on expert shapes, nr=4 rsg=1 saturates tall matrices
+    c.nr = rows >= 8192 ? 4 : rows >= 1024 ? 2 : 1; c.ks = 1; c.rsg = rows >= 8192 ? 1 : 2;
+    return c;
+  }
   if (t == QType::IQ1_S || t == QType::IQ1_M || t == QType::IQ2_XXS || t == QType::IQ2_XS) {  // ALU-bound decode
     c.nr = rows >= 1024 ? 4 : 1; c.ks = iters >= 8 ? 2 : 1; c.rsg = 2;
     return c;
@@ -127,8 +132,8 @@ void encode_matvec_rmsnorm(Enc& e, QType t, const Buffer& W, int rows, int cols,
                            float eps, const Buffer& y, int tiles_per_tg) {
   const char* kn = kname(t);
   if (!kn || t == QType::IQ1_S || t == QType::IQ1_M || t == QType::IQ2_XXS || t == QType::IQ2_XS ||
-      t == QType::Q2_K || t == QType::Q3_K || t == QType::Q4_K || t == QType::Q4_0 || t == QType::MXFP4 ||
-      cols % gpu_qk(t) != 0 || cols <= 1024)
+      t == QType::IQ2_S || t == QType::Q2_K || t == QType::Q3_K || t == QType::Q4_K || t == QType::Q4_0 ||
+      t == QType::MXFP4 || cols % gpu_qk(t) != 0 || cols <= 1024)
     die("matvec_rmsnorm", t, rows, cols);
   const MvCfg a = matvec_cfg(t, rows, cols);
   QMvArgs args{(uint32_t)rows, (uint32_t)cols, (uint32_t)row_bytes(t, cols), (uint32_t)rows, (uint32_t)cols, 0u,
@@ -275,7 +280,7 @@ void encode_matmul_h(Enc& e, QType t, const Buffer& W, int rows, int cols, const
     std::string dn = std::string("q_deq_f16_") + kn;
     e.set_pipeline(dn.c_str());
     e.set_buffer(0, W); e.set_buffer(1, w16); e.set_bytes(2, d, 16);
-    const int epl = (t == QType::Q8_0 || t == QType::MXFP4) ? 8 : 16;
+    const int epl = t == QType::IQ2_S ? 32 : (t == QType::Q8_0 || t == QType::MXFP4) ? 8 : 16;
     e.dispatch_threads(cols / epl, rows, 1, 64, 1);
     e.barrier();
     e.set_pipeline("q_mm_f16_64x128");
@@ -323,6 +328,7 @@ const char* moe_routed_name(QType r) {
     case QType::IQ1_M: return "iq1_m";
     case QType::IQ2_XXS: return "iq2_xxs";
     case QType::IQ2_XS: return "iq2_xs";
+    case QType::IQ2_S: return "iq2_s";
     case QType::Q2_K: return "q2_k";
     case QType::Q3_K: return "q3_k";
     case QType::Q4_K: return "q4_k";
@@ -349,7 +355,8 @@ void encode_moe_decode(Enc& e, const MoeDecodeArgs& a) {
   const char* r_gu = a.n_routed > 0 ? moe_routed_name(a.t_gate_up) : "iq1_s";
   const char* r_d = a.n_routed > 0 ? moe_routed_name(a.t_down) : "iq1_s";
   const char* s_n = a.has_shared ? moe_shared_name(a.t_shared) : "q6_k";
-  if (!r_gu || !r_d || !s_n) die("moe_decode type", a.t_gate_up, (int)a.t_down, (int)a.t_shared);
+  if (!r_gu || !r_d || !s_n)
+    die("moe_decode type", !r_gu ? a.t_gate_up : !r_d ? a.t_down : a.t_shared, (int)a.t_down, (int)a.t_shared);
   if (a.scratch.size < moe_decode_scratch_bytes()) die("moe_decode scratch too small", a.t_gate_up, 0, 0);
   static const long env_gu_nr = env_int("MACSEEK_MOE_GU_NR", 2), env_gu_ks = env_int("MACSEEK_MOE_GU_KS", 1),
                     env_gu_rsg = env_int("MACSEEK_MOE_GU_RSG", 4), env_d_nr = env_int("MACSEEK_MOE_D_NR", 4),
@@ -438,7 +445,8 @@ void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& 
   const char* r_gu = gu_r ? moe_routed_name(a.t_gate_up) : "iq1_s";
   const char* r_d = d_r ? moe_routed_name(a.t_down) : "iq1_s";
   const char* s_n = (gu_s || d_s) ? moe_shared_name(a.t_shared) : "q6_k";
-  if (!r_gu || !r_d || !s_n) die("moe_decode_table type", a.t_gate_up, (int)a.t_down, (int)a.t_shared);
+  if (!r_gu || !r_d || !s_n)
+    die("moe_decode_table type", !r_gu ? a.t_gate_up : !r_d ? a.t_down : a.t_shared, (int)a.t_down, (int)a.t_shared);
   const Buffer h_s = a.scratch.sub((size_t)a.n_routed * kExpertInter * 4, (size_t)kExpertInter * 4);
   QMoeArgs args{(uint32_t)a.n_routed, d_s ? 1u : 0u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
@@ -563,7 +571,7 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
   if (a.n_routed <= 0 || n < 1 || n > 8) return;
   const char* r_gu = moe_routed_name(a.t_gate_up);
   const char* r_d = moe_routed_name(a.t_down);
-  if (!r_gu || !r_d) die("moe_verify_routed type", a.t_gate_up, (int)a.t_down, 0);
+  if (!r_gu || !r_d) die("moe_verify_routed type", !r_gu ? a.t_gate_up : a.t_down, (int)a.t_down, 0);
   static const long env_gu_ks = env_int("MACSEEK_MOE_GU_KS", 1),
                     env_d_nr = env_int("MACSEEK_MOE_D_NR", 4), env_d_ks = env_int("MACSEEK_MOE_D_KS", 1),
                     env_d_rsg = env_int("MACSEEK_MOE_D_RSG", 2);
@@ -584,7 +592,7 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
     const int ti = (int)a.t_gate_up;
     const bool gu_dedup = gu_dedup_env >= 0
         ? (gu_dedup_env != 0)
-        : ((a.t_gate_up == QType::IQ1_S || a.t_gate_up == QType::IQ2_XXS ||
+        : ((a.t_gate_up == QType::IQ1_S || a.t_gate_up == QType::IQ2_XXS || a.t_gate_up == QType::IQ2_S ||
             a.t_gate_up == QType::Q3_K || a.t_gate_up == QType::Q4_K ||
             a.t_gate_up == QType::MXFP4) && n >= 2);
     if (gu_dedup) {
@@ -716,17 +724,20 @@ MoeRKern moe_rk(QType t, bool down, int cls) {
 }
 struct QMoePArgs { uint32_t n, total, dim, inter, rb_gu, rb_d, k_per_token; };
 // device copy of the IQ grid tables for the register-path kernels (QMoeTbl in quant_moe_prefill.metal): IQ1_S/IQ1_M
-// half grid (8192 uint) | IQ2_XXS half grid (1024 uint) | IQ2_XS half grid (2048 uint). Filled on CPU, read-only.
+// half grid (8192 uint) | IQ2_XXS half grid (1024 uint) | IQ2_XS half grid (2048 uint) | IQ2_S half grid (4096 uint).
 const Buffer& moe_tables() {
   static const Buffer b = [] {
     static const uint32_t g1[] = {Q_IQ1S_GRID_HALF_VALUES}, g2[] = {Q_IQ2XXS_GRID_HALF_VALUES},
-                          g2x[] = {Q_IQ2XS_GRID_HALF_VALUES};
-    static_assert(sizeof(g1) == 8192 * 4 && sizeof(g2) == 1024 * 4 && sizeof(g2x) == 2048 * 4, "grid table sizes");
-    Buffer t = Device::get().alloc(sizeof(g1) + sizeof(g2) + sizeof(g2x), "quant.moe.tbl");
+                          g2x[] = {Q_IQ2XS_GRID_HALF_VALUES}, g2s[] = {Q_IQ2S_GRID_HALF_VALUES};
+    static_assert(sizeof(g1) == 8192 * 4 && sizeof(g2) == 1024 * 4 && sizeof(g2x) == 2048 * 4 &&
+                      sizeof(g2s) == 4096 * 4,
+                  "grid table sizes");
+    Buffer t = Device::get().alloc(sizeof(g1) + sizeof(g2) + sizeof(g2x) + sizeof(g2s), "quant.moe.tbl");
     uint8_t* p = (uint8_t*)t.cpu();
     memcpy(p, g1, sizeof(g1));
     memcpy(p + sizeof(g1), g2, sizeof(g2));
     memcpy(p + sizeof(g1) + sizeof(g2), g2x, sizeof(g2x));
+    memcpy(p + sizeof(g1) + sizeof(g2) + sizeof(g2x), g2s, sizeof(g2s));
     return t;
   }();
   return b;
@@ -734,7 +745,7 @@ const Buffer& moe_tables() {
 const char* mm_moe_name(QType t) {
   switch (t) {
     case QType::IQ1_S: return "iq1_s"; case QType::IQ1_M: return "iq1_m";
-    case QType::IQ2_XXS: return "iq2_xxs"; case QType::IQ2_XS: return "iq2_xs";
+    case QType::IQ2_XXS: return "iq2_xxs"; case QType::IQ2_XS: return "iq2_xs"; case QType::IQ2_S: return "iq2_s";
     case QType::Q2_K: return "q2_k"; case QType::Q3_K: return "q3_k"; case QType::Q4_K: return "q4_k";
     case QType::Q5_K: return "q5_k"; case QType::Q6_K: return "q6_k"; case QType::Q8_0: return "q8_0";
     case QType::MXFP4: return "mxfp4";
@@ -748,6 +759,9 @@ size_t moe_header_bytes(int total, int n, int n_exp) {
 }
 }  // namespace
 
+bool moe_routed_supported(QType t) { return moe_routed_name(t) != nullptr && mm_moe_name(t) != nullptr; }
+bool moe_shared_supported(QType t) { return moe_shared_name(t) != nullptr && mm_moe_name(t) != nullptr; }
+
 size_t moe_prefill_scratch_bytes(int total, int n, int n_exp) {
   const size_t rows = (size_t)total + n;
   return moe_header_bytes(total, n, n_exp) + align256(rows * kExpertDim * 2) + align256(rows * kExpertInter * 2) +
@@ -759,7 +773,8 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   if (n <= 0) return;
   const int total = ne > 0 ? a.offs[ne] : 0;
   const char *k_gu = mm_moe_name(a.t_gate_up), *k_d = mm_moe_name(a.t_down), *k_s = mm_moe_name(a.t_shared);
-  if (!k_gu || !k_d || !k_s) die("moe_prefill types", a.t_gate_up, 0, 0);
+  if (!k_gu || !k_d || !k_s)
+    die("moe_prefill types", !k_gu ? a.t_gate_up : !k_d ? a.t_down : a.t_shared, (int)a.t_down, (int)a.t_shared);
   if (a.scratch.size < moe_prefill_scratch_bytes(total, n, ne)) die("moe_prefill scratch too small", a.t_gate_up, total, n);
   // ---- host-written header: expert pointer table, offsets, tile tables
   uint8_t* hdr = (uint8_t*)a.scratch.cpu();
@@ -831,7 +846,7 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
     uint32_t d[4] = {(uint32_t)r, (uint32_t)c, (uint32_t)row_bytes(t, c), 0};
     e.set_pipeline((std::string("q_deq_f16_") + kname(t)).c_str());
     e.set_buffer(0, W); e.set_buffer(1, s_w16.sub(dst_off, (size_t)r * c * 2)); e.set_bytes(2, d, 16);
-    e.dispatch_threads(c / ((t == QType::Q8_0 || t == QType::MXFP4) ? 8 : 16), r, 1, 64, 1);
+    e.dispatch_threads(c / (t == QType::IQ2_S ? 32 : (t == QType::Q8_0 || t == QType::MXFP4) ? 8 : 16), r, 1, 64, 1);
   };
   const Buffer b_ptrs = s_hdr;
   const Buffer b_offs = a.scratch.sub(24 * (ne + 1), 4 * (ne + 2));
