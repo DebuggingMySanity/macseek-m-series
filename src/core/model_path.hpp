@@ -34,7 +34,8 @@ inline std::string find_split1_in_dir(const std::string& dir) {
     if (n.size() < 6 || n.substr(n.size() - 5) != ".gguf") continue;
     if (n.find("-00001-of-") != std::string::npos) split1.push_back(n);
     else if (n.find("mmproj") == std::string::npos && n.find("DSpark") == std::string::npos &&
-             n.find("dspark") == std::string::npos)
+             n.find("dspark") == std::string::npos && n.find("Engram-") == std::string::npos &&
+             n.find("engram-") == std::string::npos)
       any.push_back(n);
   }
   closedir(d);
@@ -109,6 +110,47 @@ inline std::string default_model_split1() {
     closedir(dir);
   }
   return pinned + "/" + kModelSplit1;  // not found: callers report the missing file
+}
+
+inline std::string find_engram_in_dir(const std::string& dir) {
+  DIR* d = opendir(dir.c_str());
+  if (!d) return "";
+  std::vector<std::string> hits;
+  while (dirent* ent = readdir(d)) {
+    std::string n = ent->d_name;
+    if (n.size() < 6 || n.substr(n.size() - 5) != ".gguf") continue;
+    std::string lo = n;
+    for (char& c : lo) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    if (lo.find("engram") != std::string::npos && lo.find("-0000") == std::string::npos) hits.push_back(n);
+  }
+  closedir(d);
+  std::sort(hits.begin(), hits.end());
+  return hits.empty() ? "" : dir + "/" + hits[0];
+}
+
+// Discover an external standalone Engram GGUF (e.g. ISTA-DASLab DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf)
+// next to `model_path` or in an adjacent `engram/` folder.
+inline std::string find_engram_path(const std::string& model_path) {
+  if (const char* e = getenv("MACSEEK_ENGRAM"); e && *e) return e;
+  if (const char* e = getenv("MACSEEK_ENGRAM_GGUF"); e && *e) return e;
+  auto probe = [](const std::string& dir) -> std::string {
+    if (std::string p = find_engram_in_dir(dir); !p.empty()) return p;
+    if (std::string p = find_engram_in_dir(dir + "/engram"); !p.empty()) return p;
+    return "";
+  };
+  if (const char* e = getenv("MACSEEK_MODEL_DIR"); e && *e) {
+    if (std::string p = probe(e); !p.empty()) return p;
+  }
+  size_t sl = model_path.rfind('/');
+  if (sl != std::string::npos) {
+    std::string dir = model_path.substr(0, sl);
+    if (std::string p = probe(dir); !p.empty()) return p;
+    size_t sl2 = dir.rfind('/');
+    if (sl2 != std::string::npos) {
+      if (std::string p = probe(dir.substr(0, sl2)); !p.empty()) return p;
+    }
+  }
+  return "";
 }
 
 inline std::string default_model_dir() {

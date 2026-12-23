@@ -106,13 +106,15 @@ void encode_route_lists(Enc& e, Buffer ids, Buffer w, int n, const RouteLists& L
 // w = engram_gate [4][5120] (the q_weight*k_weight product). gate_out [n][4] optional (else scratch).
 // vl_mask [n] uchar optional: non-zero shuts the gate on image-span tokens.
 void encode_engram_gate(Enc& e, Buffer h, Buffer kv, Buffer w, int n, const Scratch& s, Buffer gate_out = {}, Buffer vl_mask = {});
-// Engram table rows (256 values/row, ggml_type IQ4_NL=20 / Q3_K=11 / Q2_K=10) -> F32 [n_rows][256].
+// Engram table rows (256 values/row, IQ4_NL/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0/BF16/F8_E4M3) -> F32 [n_rows][256].
+bool engram_row_supported(int gtype);
 void encode_engram_rows(Enc& e, int gtype, Buffer src, uint32_t row_stride, Buffer dst, int n_rows);
 // IQ4_NL rows (144 B, 256 values) -> F32 [n_rows][256]; src rows row_stride bytes apart (even).
 void encode_iq4nl_rows(Enc& e, Buffer src, uint32_t row_stride, Buffer dst, int n_rows);
 
 // ---------------- embedding ----------------
-// token_embd rows (ggml_type Q6_K=14 / Q5_K=13, row_stride bytes apart) -> h [n][copies][5120] (copies = 4: hc expand).
+// token_embd rows (Q6_K/Q5_K/Q8_0/BF16/F16, row_stride bytes apart) -> h [n][copies][5120] (copies = 4: hc expand).
+bool embed_supported(int gtype);
 void encode_embed(Enc& e, int gtype, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies = 4);
 // Q6_K rows of token_embd (4200 B each, row_stride bytes apart) -> h [n][copies][5120] (copies = 4: hc expand).
 void encode_embed_q6k(Enc& e, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies = 4);

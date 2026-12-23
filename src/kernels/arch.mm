@@ -292,26 +292,34 @@ void encode_engram_gate(Enc& e, Buffer h, Buffer kv, Buffer w, int n, const Scra
   e.dispatch_groups(n, 1, 1, 1024);
 }
 
+bool engram_row_supported(int gtype) {
+  return gtype == 20 || gtype == 12 || gtype == 11 || gtype == 10 || gtype == 13 || gtype == 14 || gtype == 8 ||
+         gtype == 30 || gtype == 43;
+}
+
 void encode_engram_rows(Enc& e, int gtype, Buffer src, uint32_t row_stride, Buffer dst, int n_rows) {
   ARCH_PSO(p_iq4, "arch_iq4nl_rows");
   ARCH_PSO(p_q4k, "arch_q4k_rows");
   ARCH_PSO(p_q3k, "arch_q3k_rows");
   ARCH_PSO(p_q2k, "arch_q2k_rows");
+  ARCH_PSO(p_q5k, "arch_q5k_rows");
+  ARCH_PSO(p_q6k, "arch_q6k_rows");
+  ARCH_PSO(p_q80, "arch_q8_0_rows");
+  ARCH_PSO(p_bf16, "arch_bf16_rows");
+  ARCH_PSO(p_fp8, "arch_f8_e4m3_rows");
   uint32_t v[2] = {(uint32_t)n_rows, row_stride};
   if (gtype == 20) {  // IQ4_NL
     e.set_pipeline(p_iq4);
     e.set_buffer(0, src); e.set_buffer(1, dst); e.set_bytes(2, v, sizeof(v));
     e.dispatch_threads(n_rows * 128, 1, 1, 128);
-  } else if (gtype == 12) {  // Q4_K
-    e.set_pipeline(p_q4k);
+  } else if (gtype == 14) {  // Q6_K (64 threads/row, 4 vals/thread)
+    e.set_pipeline(p_q6k);
     e.set_buffer(0, src); e.set_buffer(1, dst); e.set_bytes(2, v, sizeof(v));
-    e.dispatch_threads(n_rows * 256, 1, 1, 256);
-  } else if (gtype == 11) {  // Q3_K
-    e.set_pipeline(p_q3k);
-    e.set_buffer(0, src); e.set_buffer(1, dst); e.set_bytes(2, v, sizeof(v));
-    e.dispatch_threads(n_rows * 256, 1, 1, 256);
-  } else if (gtype == 10) {  // Q2_K
-    e.set_pipeline(p_q2k);
+    e.dispatch_threads(n_rows * 64, 1, 1, 256);
+  } else if (gtype == 13 || gtype == 12 || gtype == 11 || gtype == 10 || gtype == 8 || gtype == 30 || gtype == 43) {
+    void* pso = gtype == 13 ? p_q5k : gtype == 12 ? p_q4k : gtype == 11 ? p_q3k : gtype == 10 ? p_q2k :
+                gtype == 8 ? p_q80 : gtype == 30 ? p_bf16 : p_fp8;
+    e.set_pipeline(pso);
     e.set_buffer(0, src); e.set_buffer(1, dst); e.set_bytes(2, v, sizeof(v));
     e.dispatch_threads(n_rows * 256, 1, 1, 256);
   } else {
@@ -324,21 +332,24 @@ void encode_iq4nl_rows(Enc& e, Buffer src, uint32_t row_stride, Buffer dst, int 
   encode_engram_rows(e, 20, src, row_stride, dst, n_rows);
 }
 
+bool embed_supported(int gtype) {
+  return gtype == 14 || gtype == 13 || gtype == 8 || gtype == 30 || gtype == 1;
+}
+
 void encode_embed(Enc& e, int gtype, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies) {
   ARCH_PSO(p_q6k, "arch_embed_q6k");
   ARCH_PSO(p_q5k, "arch_embed_q5k");
   ARCH_PSO(p_q80, "arch_embed_q8_0");
+  ARCH_PSO(p_bf16, "arch_embed_bf16");
+  ARCH_PSO(p_f16, "arch_embed_f16");
   EmbedParams P{(uint32_t)n, row_stride, (uint32_t)copies, (uint32_t)kDim};
   if (gtype == 14) {  // Q6_K
     e.set_pipeline(p_q6k);
     e.set_buffer(0, rows); e.set_buffer(1, h); e.set_value(2, P);
     e.dispatch_threads(n * (kDim / 256) * 64, 1, 1, 256);
-  } else if (gtype == 13) {  // Q5_K
-    e.set_pipeline(p_q5k);
-    e.set_buffer(0, rows); e.set_buffer(1, h); e.set_value(2, P);
-    e.dispatch_threads(n * kDim, 1, 1, 256);
-  } else if (gtype == 8) {  // Q8_0
-    e.set_pipeline(p_q80);
+  } else if (gtype == 13 || gtype == 8 || gtype == 30 || gtype == 1) {
+    void* pso = gtype == 13 ? p_q5k : gtype == 8 ? p_q80 : gtype == 30 ? p_bf16 : p_f16;
+    e.set_pipeline(pso);
     e.set_buffer(0, rows); e.set_buffer(1, h); e.set_value(2, P);
     e.dispatch_threads(n * kDim, 1, 1, 256);
   } else {

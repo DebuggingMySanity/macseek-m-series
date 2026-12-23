@@ -11,6 +11,16 @@ using namespace mpp::tensor_ops;
 template <typename Q, int TN, int TKP, int NT>
 static inline void q_tile_deq(device const uchar* W, uint row_bytes, uint rows, uint r0, uint k0,
                               threadgroup half* tile, ushort tid) {
+  if constexpr (metal::is_same<Q, QB_BF16>::value) {
+    // QB_BF16::pos splits each lane across two 128-elem halves of a 256-elem block, so copy [k0, k0+128) directly.
+    constexpr int VEC = 32;  // 128 / 4
+    for (int u = tid; u < TN * VEC; u += NT) {
+      const int row = u / VEC, q = u - row * VEC;
+      device const uchar* wrow = W + (ulong)min(r0 + row, rows - 1) * row_bytes;
+      *(threadgroup half4*)(tile + row * TKP + 4 * q) = half4(QB_BF16::deq4(wrow, k0 + 4 * q));
+    }
+    return;
+  }
   constexpr int LPC = 128 / Q::EPL;
   for (int u = tid; u < TN * LPC; u += NT) {
     const int row = u / LPC, s = u - row * LPC;

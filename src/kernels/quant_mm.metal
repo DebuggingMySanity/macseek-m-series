@@ -165,7 +165,11 @@ Q_DEQ_INST(QB_IQ1M, "iq1_m")
 Q_DEQ_INST(QB_IQ2XXS, "iq2_xxs")
 Q_DEQ_INST(QB_IQ2XS, "iq2_xs")
 Q_DEQ_INST(QB_IQ2S, "iq2_s")
+Q_DEQ_INST(QB_IQ3XXS, "iq3_xxs")
+Q_DEQ_INST(QB_IQ3S, "iq3_s")
 Q_DEQ_INST(QB_MXFP4, "mxfp4")
+Q_DEQ_INST(QB_Q1_0, "q1_0")
+Q_DEQ_INST(QB_BF16, "bf16")
 
 #define Q_MM_INST1(Q, name, TM, TN, NSG, NBUF)                                                                   \
   template [[host_name("q_mm_" name "_" #TM "x" #TN "_b" #NBUF)]] kernel void q_mm<Q, TM, TN, NSG, NBUF>(      \
@@ -189,7 +193,10 @@ Q_MM_INST(QB_IQ1M, "iq1_m")
 Q_MM_INST(QB_IQ2XXS, "iq2_xxs")
 Q_MM_INST(QB_IQ2XS, "iq2_xs")
 Q_MM_INST(QB_IQ2S, "iq2_s")
+Q_MM_INST(QB_IQ3XXS, "iq3_xxs")
+Q_MM_INST(QB_IQ3S, "iq3_s")
 Q_MM_INST(QB_MXFP4, "mxfp4")
+Q_MM_INST(QB_Q1_0, "q1_0")
 
 #define Q_MMD_INST(WT, name)                                                                                     \
   template [[host_name("q_mm_" name "_64x128")]] kernel void q_mm_dense<WT, 64, 128, 4>(device const WT*,       \

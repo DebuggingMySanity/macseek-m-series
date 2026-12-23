@@ -2,8 +2,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 #include "core/metal.hpp"
+#include "core/model_path.hpp"
 #include "kernels/arch.hpp"
 #include "ref/arch_ref.hpp"
 #include "ref/arch_testutil.hpp"
@@ -125,15 +128,19 @@ int main() {
     ok &= bitexact("x (1 copy)", (float*)b1.cpu(), ref1.data(), ref1.size());
   }
 
-  // ---- Q4_K, Q3_K, and Q2_K engram rows ----
+  // ---- Q4_K, Q3_K, Q2_K, Q5_K, Q6_K, Q8_0, and BF16 engram rows ----
   for (auto [gt, stride, label] : std::vector<std::tuple<ms::q::QType, uint32_t, const char*>>{
            {ms::q::QType::Q4_K, 144u, "q4k_rows (exact 144 B)"},
            {ms::q::QType::Q3_K, 110u, "q3k_rows (exact 110 B)"},
            {ms::q::QType::Q3_K, 128u, "q3k_rows (strided 128 B)"},
            {ms::q::QType::Q2_K, 84u, "q2k_rows (exact 84 B)"},
+           {ms::q::QType::Q5_K, 176u, "q5k_rows (exact 176 B)"},
+           {ms::q::QType::Q6_K, 210u, "q6k_rows (exact 210 B)"},
+           {ms::q::QType::Q8_0, 272u, "q8_0_rows (exact 272 B)"},
+           {ms::q::QType::BF16, 512u, "bf16_rows (exact 512 B)"},
        }) {
     const int n_rows = 24 * 4;
-    const size_t rb = ms::q::block_bytes(gt);
+    const size_t rb = ms::q::row_bytes(gt, 256);
     std::vector<uint8_t> raw(n_rows * stride, 0);
     for (int i = 0; i < n_rows; i++) {
       auto blk = ref::random_blocks(gt, 256, 700 + i + (int)gt * 17);
@@ -144,6 +151,31 @@ int main() {
     std::vector<float> rf(n_rows * 256);
     for (int i = 0; i < n_rows; i++) ref::dequant_row(gt, &raw[i * stride], &rf[i * 256], 256);
     ok &= bitexact(label, (float*)bd.cpu(), rf.data(), rf.size());
+  }
+
+  // ---- F8_E4M3 engram rows (exhaustively covers all 256 byte encodings!) ----
+  {
+    const int n_rows = 4;
+    const uint32_t stride = 256;
+    std::vector<uint8_t> raw(n_rows * stride);
+    for (int i = 0; i < n_rows * 256; i++) raw[i] = (uint8_t)(i & 255);
+    Buffer bs = up(raw.data(), raw.size()), bd = d.alloc(n_rows * 256 * 4);
+    { Enc e; arch::encode_engram_rows(e, 43, bs, stride, bd, n_rows); e.wait(); }
+    const float* got = (const float*)bd.cpu();
+    int bad = 0;
+    for (int i = 0; i < n_rows * 256; i++) {
+      uint8_t x = raw[i];
+      uint32_t s = (x >> 7) & 1u, e = (x >> 3) & 0xFu, m = x & 7u;
+      if (e == 15 && m == 7) {
+        if (!std::isnan(got[i])) bad++;
+      } else {
+        float expect = e == 0 ? ((s ? -1.f : 1.f) * ((float)m / 512.f))
+                              : ((s ? -1.f : 1.f) * std::ldexp(1.f + (float)m / 8.f, (int)e - 7));
+        if (memcmp(&got[i], &expect, 4) != 0) bad++;
+      }
+    }
+    printf("  %-36s %s (%d bad)\n", "f8_e4m3_rows (all 256 values)", bad ? "FAIL" : "bit-exact", bad);
+    ok &= (bad == 0);
   }
 
   // ---- Q5_K embedding rows -> 4 hc copies and 1 copy ----
@@ -194,6 +226,63 @@ int main() {
     }
     ok &= bitexact("embed_q8_0 h (4 copies)", (float*)bh.cpu(), rf.data(), rf.size());
     ok &= bitexact("embed_q8_0 x (1 copy)", (float*)b1.cpu(), rf1.data(), rf1.size());
+  }
+
+  // ---- BF16 & F16 embedding rows -> 4 hc copies and 1 copy ----
+  for (auto [gt, name] : std::vector<std::pair<ms::q::QType, const char*>>{
+           {ms::q::QType::BF16, "embed_bf16"}, {ms::q::QType::F16, "embed_f16"}}) {
+    const int n = 4;
+    const uint32_t stride = 5120 * 2;
+    std::vector<uint8_t> raw(n * stride);
+    for (int i = 0; i < n; i++) {
+      auto row = ref::random_blocks(gt, 5120, 980 + i + (int)gt);
+      memcpy(&raw[i * stride], row.data(), stride);
+    }
+    Buffer bs = up(raw.data(), raw.size()), bh = d.alloc(n * 20480 * 4), b1 = d.alloc(n * 5120 * 4);
+    {
+      Enc e;
+      arch::encode_embed(e, (int)gt, bs, stride, bh, n, 4);
+      arch::encode_embed(e, (int)gt, bs, stride, b1, n, 1);
+      e.wait();
+    }
+    std::vector<float> rf(n * 20480), rf1(n * 5120);
+    for (int i = 0; i < n; i++) {
+      ref::dequant_row(gt, &raw[i * stride], &rf1[i * 5120], 5120);
+      for (int j = 0; j < 4; j++) memcpy(&rf[i * 20480 + j * 5120], &rf1[i * 5120], 5120 * 4);
+    }
+    ok &= bitexact((std::string(name) + " h (4 copies)").c_str(), (float*)bh.cpu(), rf.data(), rf.size());
+    ok &= bitexact((std::string(name) + " x (1 copy)").c_str(), (float*)b1.cpu(), rf1.data(), rf1.size());
+  }
+
+  // ---- External standalone Engram GGUF path discovery (e.g. ISTA-DASLab #19 layout) ----
+  {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "macseek_test_engram_disc";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / "engram", ec);
+    auto touch = [](const fs::path& p) { std::ofstream f(p); f << "x"; };
+    const fs::path main_split = tmp / "Model-00001-of-00002.gguf";
+    const fs::path sub_engram = tmp / "engram" / "Model-Engram-IQ4_NL.gguf";
+    const fs::path dir_engram = tmp / "Model-Engram-Q4_K.gguf";
+    touch(main_split);
+    touch(sub_engram);
+    bool disc_ok = true;
+    // With only engram/ subdir present: find_split1_in_dir picks main_split, find_engram_path picks engram/*.gguf
+    disc_ok &= (find_split1_in_dir(tmp.string()) == main_split.string());
+    if (!getenv("MACSEEK_ENGRAM") && !getenv("MACSEEK_ENGRAM_GGUF")) {
+      disc_ok &= (find_engram_path(main_split.string()) == sub_engram.string());
+      // Same-dir Engram takes precedence over engram/ subdir, and find_split1_in_dir ignores Engram-* when single-file
+      touch(dir_engram);
+      disc_ok &= (find_engram_path(main_split.string()) == dir_engram.string());
+      fs::remove(main_split, ec);
+      const fs::path single_main = tmp / "Model-Q1_0.gguf";
+      touch(single_main);
+      disc_ok &= (find_split1_in_dir(tmp.string()) == single_main.string());
+    }
+    fs::remove_all(tmp, ec);
+    printf("  %-44s %s\n", "find_engram_path / find_split1_in_dir", disc_ok ? "ok" : "FAIL");
+    ok &= disc_ok;
   }
   printf(ok ? "test_arch_engram: ALL OK\n" : "test_arch_engram: FAILED\n");
   return ok ? 0 : 1;

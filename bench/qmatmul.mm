@@ -226,6 +226,13 @@ int main(int argc, char** argv) {
       bench_moe_real(peak, rn, rgroup, zs, QType::IQ2_XXS, QType::IQ2_S, QType::Q8_0, reps);
       bench_moe_real(peak, rn, rgroup, zs, QType::IQ2_S, QType::IQ2_S, QType::Q5_K, reps);
     }
+    if (rtypes == "all" || rtypes == "iq3") {
+      bench_moe_real(peak, rn, rgroup, zs, QType::IQ3_XXS, QType::IQ3_XXS, QType::Q8_0, reps);
+      bench_moe_real(peak, rn, rgroup, zs, QType::IQ3_S, QType::IQ3_S, QType::Q8_0, reps);
+    }
+    if (rtypes == "all" || rtypes == "q10") {
+      bench_moe_real(peak, rn, rgroup, zs, QType::Q1_0, QType::Q1_0, QType::Q5_K, reps);
+    }
     return 0;
   }
   if (moe) { bench_moe(peak); return 0; }
