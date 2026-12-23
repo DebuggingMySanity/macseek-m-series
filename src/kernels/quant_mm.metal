@@ -164,6 +164,7 @@ Q_DEQ_INST(QB_IQ1S, "iq1_s")
 Q_DEQ_INST(QB_IQ1M, "iq1_m")
 Q_DEQ_INST(QB_IQ2XXS, "iq2_xxs")
 Q_DEQ_INST(QB_IQ2XS, "iq2_xs")
+Q_DEQ_INST(QB_IQ2S, "iq2_s")
 Q_DEQ_INST(QB_MXFP4, "mxfp4")
 
 #define Q_MM_INST1(Q, name, TM, TN, NSG, NBUF)                                                                   \
@@ -187,6 +188,7 @@ Q_MM_INST(QB_IQ1S, "iq1_s")
 Q_MM_INST(QB_IQ1M, "iq1_m")
 Q_MM_INST(QB_IQ2XXS, "iq2_xxs")
 Q_MM_INST(QB_IQ2XS, "iq2_xs")
+Q_MM_INST(QB_IQ2S, "iq2_s")
 Q_MM_INST(QB_MXFP4, "mxfp4")
 
 #define Q_MMD_INST(WT, name)                                                                                     \

@@ -22,7 +22,13 @@ kernel void q_mv(device const uchar* W [[buffer(0)]], device const float* x [[bu
   for (uint ib = kk * BPI + slot; ib < nb; ib += ks * BPI) {
     float4 xr[Q::X4];
     Q::load_x(xg + ib * Q::QK, sub, xr);
-    for (int r = 0; r < NR; r++) acc[r] += Q::dot(wr[r] + ib * Q::BB, sub, xr);
+    if constexpr (Q::HAS_RAW_HDR) {
+      typename Q::RawHdr rh[NR];
+      _Pragma("unroll") for (int r = 0; r < NR; r++) rh[r] = Q::load_raw(wr[r] + ib * Q::BB, sub);
+      _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r] += Q::dot_raw(rh[r], sub, xr);
+    } else {
+      for (int r = 0; r < NR; r++) acc[r] += Q::dot(wr[r] + ib * Q::BB, sub, xr);
+    }
   }
   for (int r = 0; r < NR; r++) acc[r] = simd_sum(acc[r]);
   if (ks > 1) {
@@ -60,6 +66,7 @@ Q_MV_INST(QB_IQ1S, "iq1_s")
 Q_MV_INST(QB_IQ1M, "iq1_m")
 Q_MV_INST(QB_IQ2XXS, "iq2_xxs")
 Q_MV_INST(QB_IQ2XS, "iq2_xs")
+Q_MV_INST(QB_IQ2S, "iq2_s")
 Q_MV_INST(QB_MXFP4, "mxfp4")
 
 // ---------------- decode matvec with the input RMSNorm fused into the x loads ----------------
@@ -230,6 +237,7 @@ Q_MVN_INST(QB_IQ1S, "iq1_s")
 Q_MVN_INST(QB_IQ1M, "iq1_m")
 Q_MVN_INST(QB_IQ2XXS, "iq2_xxs")
 Q_MVN_INST(QB_IQ2XS, "iq2_xs")
+Q_MVN_INST(QB_IQ2S, "iq2_s")
 Q_MVN_INST(QB_MXFP4, "mxfp4")
 
 // ---------------- exact multi-token decode matvec (bit-identical to q_mv for each token t < a.n) ----------------

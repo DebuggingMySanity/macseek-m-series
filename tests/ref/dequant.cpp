@@ -11,6 +11,7 @@ namespace ref {
 static const uint64_t kIQ1S[2048] = {Q_IQ1S_GRID_VALUES};
 static const uint64_t kIQ2XXS[256] = {Q_IQ2XXS_GRID_VALUES};
 static const uint64_t kIQ2XS[512] = {Q_IQ2XS_GRID_VALUES};
+static const uint64_t kIQ2S[1024] = {Q_IQ2S_GRID_VALUES};
 static const uint8_t kSigns[128] = {Q_KSIGNS_IQ2XS_VALUES};
 static const int8_t kIQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 static const int8_t kFP4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
@@ -189,6 +190,26 @@ void dequant_row(QType t, const void* srcv, float* y, int64_t n) {
         }
       }
       return;
+    case QType::IQ2_S:
+      for (int64_t b = 0; b < n / 256; b++, s += 82) {
+        const float d = fp16_to_f32(rd16(s));
+        const uint8_t* qs = s + 2;
+        const uint8_t* signs = s + 34;
+        const uint8_t* qh = s + 66;
+        const uint8_t* scales = s + 74;
+        for (int ib = 0; ib < 8; ib++) {
+          const float db0 = d * (0.5f + (scales[ib] & 0xF)) * 0.25f;
+          const float db1 = d * (0.5f + (scales[ib] >> 4)) * 0.25f;
+          for (int l = 0; l < 4; l++, y += 8) {
+            const uint32_t idx = qs[4 * ib + l] | (((qh[ib] >> (2 * l)) & 3u) << 8);
+            const uint8_t* g = (const uint8_t*)&kIQ2S[idx];
+            const uint8_t sg = signs[4 * ib + l];
+            const float db = l < 2 ? db0 : db1;
+            for (int j = 0; j < 8; j++) y[j] = db * g[j] * (sg & (1 << j) ? -1.f : 1.f);
+          }
+        }
+      }
+      return;
     case QType::IQ2_XXS:
       for (int64_t b = 0; b < n / 256; b++, s += 66) {
         const float d = fp16_to_f32(rd16(s));
@@ -248,7 +269,7 @@ std::vector<uint8_t> random_blocks(QType t, int64_t n, uint32_t seed, float scal
       case QType::F32: { float f = nd(rng) * scale * 10; memcpy(p, &f, 4); } break;
       case QType::F16: put16(p, h(nd(rng) * scale * 10)); break;
       case QType::BF16: { float f = nd(rng) * scale * 10; uint32_t u; memcpy(&u, &f, 4); put16(p, (uint16_t)(u >> 16)); } break;
-      case QType::Q8_0: case QType::IQ4_NL: case QType::IQ1_S: case QType::IQ2_XXS: case QType::IQ2_XS:
+      case QType::Q8_0: case QType::IQ4_NL: case QType::IQ1_S: case QType::IQ2_XXS: case QType::IQ2_XS: case QType::IQ2_S:
         put16(p, h(t == QType::Q8_0 ? sc / 16 : sc)); break;
       case QType::IQ1_M: {
         uint16_t dh = h(sc);

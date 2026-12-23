@@ -115,8 +115,9 @@ kernel void q_moe_mm_down(device const half* H [[buffer(0)]], device float* Z [[
 // grid tables used by the cooperative dequant (device copies of the constant tables: divergent per-lane lookups are
 // much cheaper through the regular load path than through constant memory)
 struct QMoeTbl { device const uint2* g1; threadgroup const uint2* g2; };
-// tables: tbl = device copy (IQ1_S half grid 4096 uint2 | IQ2_XXS half grid 512 uint2 | IQ2_XS half grid 1024 uint2).
-// IQ2_XXS (4 KB) and IQ2_XS (8 KB) kernels copy their grid into threadgroup memory first (lower-latency divergent lookups).
+// tables: tbl = device copy (IQ1_S half grid 4096 uint2 | IQ2_XXS half grid 512 uint2 | IQ2_XS half grid 1024 uint2 |
+// IQ2_S half grid 2048 uint2). IQ2_XXS (4 KB) and IQ2_XS (8 KB) copy into TG memory; IQ1_S (32 KB) and IQ2_S (16 KB)
+// read directly from device memory (keeps TG memory at 16 B -> full occupancy).
 template <typename Q, int NSG>
 static inline QMoeTbl q_moe_tbl(device const uint2* tbl, threadgroup uint2* tgt, ushort sg, ushort lane) {
   if (is_same<Q, QB_IQ2XXS>::value) {
@@ -210,6 +211,31 @@ template <int NG> struct QDeqq<QB_IQ2XS, NG> {
         const uint2 sm = uint2(((sb & 1u) << 15) | ((sb & 2u) << 30), ((sb & 4u) << 13) | ((sb & 8u) << 28));
         const uint2 e = tb.g2[2 * (w & 511u) + (q & 1)] ^ sm;
         out[g2 + h] = half4((h == 0 ? db0 : db1) * float4(as_type<half4>(e)));
+      }
+    }
+  }
+};
+
+template <int NG> struct QDeqq<QB_IQ2S, NG> {
+  static inline void run(device const uchar* row, uint k0, uint q, thread half4* out, thread const QMoeTbl& tb) {
+    device const uint2* g2s = tb.g1 + 5632;
+    for (int g2 = 0; g2 < NG; g2 += 2) {
+      const uint k = k0 + 16 * g2;
+      device const uchar* b = row + (ulong)(k >> 8) * 82;
+      const uint ib = (k >> 5) & 7;
+      const float d = q_ldh(b);
+      const uint sc = b[74 + ib];
+      const float db0 = d * (0.5f + float(sc & 0xFu)) * 0.25f, db1 = d * (0.5f + float(sc >> 4)) * 0.25f;
+      const uint qs4 = q_ld32(b + 2 + 4 * ib);
+      const uint sg4 = q_ld32(b + 34 + 4 * ib);
+      const uint qh = b[66 + ib];
+      for (int h = 0; h < 2 && g2 + h < NG; h++) {
+        const uint gq = 2 * h + (q >> 1);
+        const uint idx = ((qs4 >> (8 * gq)) & 0xFFu) | (((qh >> (2 * gq)) & 3u) << 8);
+        const ushort sb = ushort((sg4 >> (8 * gq + 4 * (q & 1))) & 15u);
+        const uint2 e = g2s[2 * idx + (q & 1)];
+        const half4 hv = as_type<half4>(as_type<ushort4>(e) ^ ((ushort4(sb) << ushort4(15, 14, 13, 12)) & ushort4(0x8000u)));
+        out[g2 + h] = half4((h == 0 ? db0 : db1) * float4(hv));
       }
     }
   }
@@ -369,6 +395,7 @@ Q_MOER_ALL(QB_IQ1S, "iq1_s")
 Q_MOER_ALL(QB_IQ1M, "iq1_m")
 Q_MOER_ALL(QB_IQ2XXS, "iq2_xxs")
 Q_MOER_ALL(QB_IQ2XS, "iq2_xs")
+Q_MOER_ALL(QB_IQ2S, "iq2_s")
 Q_MOER_ALL(QB_Q2K, "q2_k")
 Q_MOER_ALL(QB_Q3K, "q3_k")
 Q_MOER_ALL(QB_Q4K, "q4_k")
@@ -407,6 +434,7 @@ Q_MOEP_INST(QB_IQ1S, "iq1_s")
 Q_MOEP_INST(QB_IQ1M, "iq1_m")
 Q_MOEP_INST(QB_IQ2XXS, "iq2_xxs")
 Q_MOEP_INST(QB_IQ2XS, "iq2_xs")
+Q_MOEP_INST(QB_IQ2S, "iq2_s")
 Q_MOEP_INST(QB_Q2K, "q2_k")
 Q_MOEP_INST(QB_Q3K, "q3_k")
 Q_MOEP_INST(QB_Q4K, "q4_k")

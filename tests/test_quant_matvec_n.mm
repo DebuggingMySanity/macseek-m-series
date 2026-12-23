@@ -17,6 +17,7 @@ int main() {
       {QType::IQ2_XXS, 5120, 2304, 1, 16, true}, {QType::IQ1_S, 5120, 2304, 1, 13, false},
       {QType::IQ1_M, 2304, 5120, 1, 4, false},   {QType::IQ1_M, 5120, 2304, 1, 10, true},
       {QType::IQ2_XS, 2304, 5120, 1, 3, false},  {QType::IQ2_XS, 5120, 2304, 1, 9, false},
+      {QType::IQ2_S, 2304, 5120, 1, 4, false},   {QType::IQ2_S, 5120, 2304, 1, 11, true},
       {QType::Q2_K, 2304, 5120, 1, 4, false},    {QType::Q2_K, 5120, 2304, 1, 11, true},
       {QType::Q3_K, 2304, 5120, 1, 5, false},    {QType::Q3_K, 5120, 2304, 1, 10, true},
       {QType::Q4_K, 2304, 5120, 1, 3, false},    {QType::Q4_K, 5120, 2304, 1, 12, false},

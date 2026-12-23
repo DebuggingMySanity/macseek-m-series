@@ -20,6 +20,7 @@ int main() {
       {QType::IQ1_M, 2304, 5120, 1, false, "exp gate"},      {QType::IQ1_M, 5120, 2304, 1, true, "exp down acc"},
       {QType::IQ2_XXS, 2304, 5120, 1, false, "exp gate"},    {QType::IQ2_XXS, 5120, 2304, 1, false, "exp down"},
       {QType::IQ2_XS, 2304, 5120, 1, false, "exp gate"},     {QType::IQ2_XS, 5120, 2304, 1, true, "exp down acc"},
+      {QType::IQ2_S, 2304, 5120, 1, false, "exp gate"},      {QType::IQ2_S, 5120, 2304, 1, true, "exp down acc"},
       {QType::Q2_K, 2304, 5120, 1, false, "exp gate"},       {QType::Q2_K, 5120, 2304, 1, true, "exp down acc"},
       {QType::Q3_K, 2304, 5120, 1, false, "exp gate"},       {QType::Q3_K, 5120, 2304, 1, true, "exp down acc"},
       {QType::Q4_K, 2304, 5120, 1, false, "exp gate"},       {QType::Q4_K, 5120, 2304, 1, true, "exp down acc"},
