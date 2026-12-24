@@ -57,6 +57,9 @@ with open(sys.argv[2], 'w') as f:
         for i in range(4): words.append(H[b[2 * i]] | (H[b[2 * i + 1]] << 16))
     f.write('\n// derived: IQ1_S grid as half values, 4 x uint32 (= 8 halfs) per entry\n')
     f.write('#define Q_IQ1S_GRID_HALF_VALUES \\\n  ' + fmt(words, 8) + '\n')
+    t2 = [sum(((v >> (8 * j)) & 3) << (2 * j) for j in range(8)) for v in iq1s]
+    f.write('\n// derived: IQ1_S grid, 8 x 2-bit two\'s complement per uint16 entry\n')
+    f.write('#define Q_IQ1S_GRID_T2_VALUES \\\n  ' + ', '.join('0x%04x' % c for c in t2) + '\n')
     import struct as _st
     def h(v): return _st.unpack('<H', _st.pack('<e', float(v)))[0]
     words = []

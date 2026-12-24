@@ -47,6 +47,7 @@ static int bench_moe(double bw, int reps) {
   printf("MoE decode (6 routed + shared, 2 dispatches + barrier)\n");
   printf("%-8s %-8s %-6s %9s %8s %7s  %s\n", "gate/up", "down", "shared", "MB", "us", "GB/s", "%BW");
   for (const Combo& c : combos) {
+    if (const char* f = getenv("MOE_ONLY")) if (std::string(q::type_name(c.gu)) + "/" + q::type_name(c.dn) != f) continue;
     const size_t gu = q::row_bytes(c.gu, D) * I, dn = q::row_bytes(c.dn, I) * D;
     const size_t sgu = q::row_bytes(c.sh, D) * I, sdn = q::row_bytes(c.sh, I) * D;
     const size_t per = 6 * (2 * gu + dn) + 2 * sgu + sdn;
@@ -249,6 +250,7 @@ int main(int argc, char** argv) {
       for (int nr : {1, 2, 4}) for (int rsg : {1, 2, 4, 8}) for (int ks : {1, 2, 4, 8, 16, 32}) {
         if (rsg * ks > 32 || rsg * ks < 1) continue;
         double t = run({nr, rsg, ks});
+        if (wbytes / t / 1e3 > 1.15 * bw) continue;  // faster than DRAM: the dispatch exceeded the pipeline's thread limit and did not run
         if (t < best) { best = t; bc = {nr, rsg, ks}; }
       }
       printf("    sweep best: nr=%d rsg=%d ks=%d  %.1f us  %.1f%%\n", bc.nr, bc.rsg, bc.ks, best,

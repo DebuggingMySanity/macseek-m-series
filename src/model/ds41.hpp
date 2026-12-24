@@ -151,5 +151,6 @@ class Model {
 
 // Convert a [128, 512] indexer.attn_k tensor from Q8_0 / F16 / F32 / BF16 into raw BF16 [128][512] for attn_kv.metal.
 void normalize_idx_k_bf16(q::QType src_type, const void* src_bytes, uint16_t* dst_bf16);
+void upcast_q6k_to_q8_0(const void* src_bytes, void* dst_bytes, size_t n_el);
 
 }  // namespace ms::ds41

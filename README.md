@@ -1,3 +1,7 @@
+> **This is a fork of [arnavprabhu/MacSeek](https://github.com/arnavprabhu/MacSeek) for older M-series Macs.** On an M2 Max it runs the
+> 1-bit model 20 to 21% faster than the original code with identical output, and adds support for the Cloudroom builds.
+> Figures, settings and limits: **[docs/m-series.md](docs/m-series.md)**. Every number further down this page is upstream's, from an M5 Pro.
+
 <div align="center">
 
 # MacSeek

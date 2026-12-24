@@ -13,6 +13,14 @@ constant uint q_iq3s_gridh[1024] __attribute__((aligned(16))) = {Q_IQ3S_GRID_HAL
 constant uint q_iq2_signh[512] __attribute__((aligned(16))) = {Q_IQ2_SIGNH_VALUES};
 constant uint q_q1_0_gridh[1024] __attribute__((aligned(16))) = {Q_Q1_0_GRID_HALF_VALUES};
 static inline uint4 q_tbl4(constant uint* t, uint i) { return ((constant uint4*)t)[i]; }
+// Compact IQ1 grid: the 32 KB half table misses the shader data cache on M2-class GPUs. Same bits as q_iq1s_gridh.
+constant ushort q_iq1s_grid_t2[2048] = {Q_IQ1S_GRID_T2_VALUES};
+static inline uint4 q_iq1s_e(uint i) {
+  const ushort c = q_iq1s_grid_t2[i];
+  const half4 lo = half4(as_type<short4>(ushort4(c) << ushort4(14, 12, 10, 8)) >> 14);
+  const half4 hi = half4(as_type<short4>(ushort4(c) << ushort4(6, 4, 2, 0)) >> 14);
+  return uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+}
 static inline uint2 q_tbl2(constant uint* t, uint i) { return ((constant uint2*)t)[i]; }
 
 // 7-bit IQ2 sign index + parity -> 8 half sign-bit masks (4 x uint32), computed in registers (beats table lookup)

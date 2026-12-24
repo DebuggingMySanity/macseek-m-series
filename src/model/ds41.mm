@@ -185,6 +185,31 @@ void normalize_idx_k_bf16(QType src_type, const void* src_bytes, uint16_t* dst) 
   }
 }
 
+// Re-encode Q6_K rows as Q8_0 (near-lossless upcast) so a shared expert whose gate/up/down mix the two types can use one kernel.
+void upcast_q6k_to_q8_0(const void* src_bytes, void* dst_bytes, size_t n_el) {
+  const uint8_t* src = (const uint8_t*)src_bytes;   // block: ql[128] qh[64] scales[16] d(fp16) = 210 bytes / 256 weights
+  uint8_t* dst = (uint8_t*)dst_bytes;               // block: d(fp16) qs[32] = 34 bytes / 32 weights
+  for (size_t b = 0; b < n_el / 256; b++, src += 210) {
+    __fp16 dh; memcpy(&dh, src + 208, 2);
+    const int8_t* sc = (const int8_t*)(src + 192);
+    float x[256];
+    for (int h = 0; h < 2; h++) {
+      const uint8_t* ql = src + h * 64; const uint8_t* qh = src + 128 + h * 32;
+      for (int i = 0; i < 128; i++) {
+        const int lo = i < 64 ? (ql[i] & 0xF) : (ql[i - 64] >> 4);
+        const int hi = (qh[i % 32] >> (2 * (i / 32))) & 3;
+        x[h * 128 + i] = (float)dh * (float)sc[h * 8 + i / 16] * (float)((lo | (hi << 4)) - 32);
+      }
+    }
+    for (int k = 0; k < 8; k++, dst += 34) {
+      float amax = 0; for (int i = 0; i < 32; i++) amax = std::max(amax, std::fabs(x[k * 32 + i]));
+      const float dd = amax / 127.f, id = dd > 0 ? 1.f / dd : 0.f;
+      __fp16 h16 = (__fp16)dd; memcpy(dst, &h16, 2);
+      for (int i = 0; i < 32; i++) ((int8_t*)dst)[2 + i] = (int8_t)std::clamp((int)std::lround(x[k * 32 + i] * id), -127, 127);
+    }
+  }
+}
+
 // y[n][rows] = x[n][cols] . W^T  (picks decode / small-n / prefill kernel)
 static int mvn_max() { static const int v = (int)env_int("MACSEEK_MATVEC_N_MAX", 16); return v; }   // small-n path
 static void linear(Enc& e, const W& w, const Buffer& x, const Buffer& y, int n, bool acc = false) {
@@ -249,6 +274,22 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
         slot++;
       }
       if (p_->weights_resident) d.add_resident({all});
+    }
+  }
+  {  // shared experts stored with mixed Q6_K / Q8_0 matrices: upcast the Q6_K ones so gate/up/down share one type
+    for (int l = 0; l < cfg_.n_layers; l++) {
+      W* m[3] = {&P.L[l].sh_gate, &P.L[l].sh_up, &P.L[l].sh_down};
+      bool q8 = false, only = true;
+      for (W* w : m) { q8 |= w->t == QType::Q8_0; only &= w->t == QType::Q8_0 || w->t == QType::Q6_K; }
+      if (!q8 || !only) continue;
+      for (W* w : m) {
+        if (w->t != QType::Q6_K) continue;
+        const size_t n_el = (size_t)w->rows * (size_t)w->cols;
+        Buffer nb = d.alloc(n_el / 32 * 34, "shexp_q8_0");
+        upcast_q6k_to_q8_0(w->b.cpu(), nb.cpu(), n_el);
+        w->b = nb; w->t = QType::Q8_0;
+        if (p_->weights_resident) d.add_resident({nb});
+      }
     }
   }
   {  // Bit-exact BF16 router weights (halves 315 MB/tok DRAM reads when low 16 bits of every F32 weight are 0)
@@ -1605,8 +1646,12 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     if ((++P.dec_steps & 63) == 0) {
       MemStatus cur = mem_status();
       // Detect real swap or VM compressor growth (not unfaulted Metal scratch in phys_footprint).
-      P.mem_pressure = swap_grew(P.mem_base, cur, 128ull << 20) ||
-                       (cur.compressed > P.mem_base.compressed + (1024ull << 20));
+      const bool grew = swap_grew(P.mem_base, cur, 128ull << 20) ||
+                        (cur.compressed > P.mem_base.compressed + (1024ull << 20));
+      if (grew != P.mem_pressure && env_int("MACSEEK_VERBOSE", 1))
+        fprintf(stderr, "macseek: memory %s: expert prefetch %s\n", grew ? "growing" : "settled", grew ? "paused" : "on");
+      P.mem_pressure = grew;
+      P.mem_base = cur;   // compare with the last check, not with model load: one early page-out must not disable prefetch for good
     }
     if (lfu_cost_alpha > 0.f && (P.dec_steps & 7) == 0) {
       cache_->set_layer_weight(0, 1.0 + lfu_cost_alpha);

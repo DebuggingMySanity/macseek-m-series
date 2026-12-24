@@ -628,7 +628,7 @@ struct QB_IQ1S_T {
     const uint qh = q_ld16(b + 34 + 2 * ib), qs = qsbytes(b, ib, l0);
     const float dl = q_ldh(b) * float(2 * ((qh >> 12) & 7) + 1), delta = (qh & 0x8000) ? -0.125f : 0.125f;
     for (int g = 0; g < G; g++) {
-      const uint4 e = q_tbl4(q_iq1s_gridh, ((qs >> (8 * g)) & 0xFF) | (((qh >> (3 * (l0 + g))) & 7) << 8));
+      const uint4 e = q_iq1s_e(((qs >> (8 * g)) & 0xFF) | (((qh >> (3 * (l0 + g))) & 7) << 8));
       w[2 * g] = dl * (float4(as_type<half4>(e.xy)) + delta);
       w[2 * g + 1] = dl * (float4(as_type<half4>(e.zw)) + delta);
     }
@@ -644,7 +644,7 @@ struct QB_IQ1S_T {
     const uint qh = uint(h.qh), qs = h.qs;
     float s = 0;
     for (int g = 0; g < G; g++) {
-      const uint4 e = q_tbl4(q_iq1s_gridh, ((qs >> (8 * g)) & 0xFF) | (((qh >> (3 * (l0 + g))) & 7) << 8));
+      const uint4 e = q_iq1s_e(((qs >> (8 * g)) & 0xFF) | (((qh >> (3 * (l0 + g))) & 7) << 8));
       s += metal::dot(float4(as_type<half4>(e.xy)), xr[2 * g]) + metal::dot(float4(as_type<half4>(e.zw)), xr[2 * g + 1]);
     }
     const float dl = float(h.d) * float(2 * ((qh >> 12) & 7) + 1);
@@ -655,7 +655,7 @@ struct QB_IQ1S_T {
     const uint qh = q_ld16(b + 34 + 2 * ib), qs = qsbytes(b, ib, l0);
     float s = 0;
     for (int g = 0; g < G; g++) {
-      const uint4 e = q_tbl4(q_iq1s_gridh, ((qs >> (8 * g)) & 0xFF) | (((qh >> (3 * (l0 + g))) & 7) << 8));
+      const uint4 e = q_iq1s_e(((qs >> (8 * g)) & 0xFF) | (((qh >> (3 * (l0 + g))) & 7) << 8));
       s += metal::dot(float4(as_type<half4>(e.xy)), xr[2 * g]) + metal::dot(float4(as_type<half4>(e.zw)), xr[2 * g + 1]);
     }
     const float dl = q_ldh(b) * float(2 * ((qh >> 12) & 7) + 1);
@@ -673,7 +673,7 @@ struct QB_IQ1S_T {
     const uint qh = q_ld16(b + 34 + 2 * ib), qs = qsbytes(b, ib, l0);
     Block u;
     for (int g = 0; g < G; g++) {
-      const uint4 e = q_tbl4(q_iq1s_gridh, ((qs >> (8 * g)) & 0xFF) | (((qh >> (3 * (l0 + g))) & 7) << 8));
+      const uint4 e = q_iq1s_e(((qs >> (8 * g)) & 0xFF) | (((qh >> (3 * (l0 + g))) & 7) << 8));
       u.h[2 * g] = as_type<half4>(e.xy); u.h[2 * g + 1] = as_type<half4>(e.zw);
     }
     u.dl = q_ldh(b) * float(2 * ((qh >> 12) & 7) + 1);
@@ -810,8 +810,8 @@ struct QB_IQ1M {
     const float dl = d * float(2 * sw + 1);
     const uint qs = q_ld16(b + 4 * ib + 2 * hf);
     const uint qh = b[32 + 2 * ib + hf];
-    const uint4 e0 = q_tbl4(q_iq1s_gridh, (qs & 0xFFu) | ((qh & 7u) << 8));
-    const uint4 e1 = q_tbl4(q_iq1s_gridh, (qs >> 8) | (((qh >> 4) & 7u) << 8));
+    const uint4 e0 = q_iq1s_e((qs & 0xFFu) | ((qh & 7u) << 8));
+    const uint4 e1 = q_iq1s_e((qs >> 8) | (((qh >> 4) & 7u) << 8));
     const float d0 = (qh & 0x08u) ? -0.125f : 0.125f;
     const float d1 = (qh & 0x80u) ? -0.125f : 0.125f;
     w[0] = dl * (float4(as_type<half4>(e0.xy)) + d0);
@@ -827,8 +827,8 @@ struct QB_IQ1M {
     const float dl = d * float(2 * sw + 1);
     const uint qs = q_ld16(b + 4 * ib + 2 * hf);
     const uint qh = b[32 + 2 * ib + hf];
-    const uint4 e0 = q_tbl4(q_iq1s_gridh, (qs & 0xFFu) | ((qh & 7u) << 8));
-    const uint4 e1 = q_tbl4(q_iq1s_gridh, (qs >> 8) | (((qh >> 4) & 7u) << 8));
+    const uint4 e0 = q_iq1s_e((qs & 0xFFu) | ((qh & 7u) << 8));
+    const uint4 e1 = q_iq1s_e((qs >> 8) | (((qh >> 4) & 7u) << 8));
     const float d0 = (qh & 0x08u) ? -0.125f : 0.125f;
     const float d1 = (qh & 0x80u) ? -0.125f : 0.125f;
     const float s = metal::dot(float4(as_type<half4>(e0.xy)), xr[0]) + metal::dot(float4(as_type<half4>(e0.zw)), xr[1]) +
@@ -855,8 +855,8 @@ struct QB_IQ1M {
     const uint sw = (((ib < 4 ? sc01 : sc23) >> (16 * ((ib >> 1) & 1))) >> (6 * (ib & 1) + 3 * hf)) & 7u;
     const uint qs = q_ld16(b + 4 * ib + 2 * hf);
     const uint qh = b[32 + 2 * ib + hf];
-    const uint4 e0 = q_tbl4(q_iq1s_gridh, (qs & 0xFFu) | ((qh & 7u) << 8));
-    const uint4 e1 = q_tbl4(q_iq1s_gridh, (qs >> 8) | (((qh >> 4) & 7u) << 8));
+    const uint4 e0 = q_iq1s_e((qs & 0xFFu) | ((qh & 7u) << 8));
+    const uint4 e1 = q_iq1s_e((qs >> 8) | (((qh >> 4) & 7u) << 8));
     return {{as_type<half4>(e0.xy), as_type<half4>(e0.zw), as_type<half4>(e1.xy), as_type<half4>(e1.zw)},
             d * float(2 * sw + 1), (qh & 0x08u) ? -0.125f : 0.125f, (qh & 0x80u) ? -0.125f : 0.125f};
   }
