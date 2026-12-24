@@ -230,6 +230,9 @@ second half of a 4000-token trace measured after warming on the first half; stat
 Synthetic routing, so only the ranking is meaningful. Frequency beats recency, and sampled LFU loses nothing
 against exact LFU. Real routing statistics from the model decide the final policy.
 
+**Aging period, from recorded routing (this fork):** halving the counts every 8,192 accesses (about 34 tokens) instead of every 262,144
+(about 1,090 tokens) is now the default; see [docs/m-series.md](../m-series.md). `MACSEEK_LFU_PERIOD=262144` restores the old value.
+
 **Engram rows (`bench_engram_io`, uniformly random cold rows, row cache off):**
 
 Decode, 48 rows per token (100 tokens per config):

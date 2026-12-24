@@ -10,6 +10,7 @@ machine: a 16-inch MacBook Pro, **M2 Max, 96 GB, macOS 27.2**. Other chips are u
 |---|---|---|
 | IQ1_S lookup table cut from 32 KB to 4 KB (`q_iq1s_e`) | Expert step 950 to 540 µs per layer; whole model +20 to 21% | Identical tokens |
 | Expert prefetch recovers after memory pressure | Before, one early page-out could switch prefetch off for the rest of the run: 6.37 against 8.40 tok/s at the same 46 GiB cache | Identical tokens |
+| Expert cache forgets old use sooner (`MACSEEK_LFU_PERIOD` 262144 to 8192) | Five mixed prompts: 3-bit model 7.2 to 9.7 tok/s (+33 to 34%), 1-bit model 15.0 to 16.2 (+8%) | Identical text |
 | Shared experts that mix Q6_K and Q8_0 are re-encoded as Q8_0 at load | The Cloudroom files load | Near-lossless, not bit-exact against Q6_K |
 | `bench_qmatvec --sweep` drops results faster than memory allows | Metal silently skips a dispatch above the pipeline's thread limit, which looked like a record | Benchmark only |
 
@@ -28,7 +29,25 @@ One request at a time, no speculative decoding, `MACSEEK_MOEP_PATH=0`.
 
 Both columns fell between the pairs. Compare within a pair, not across them.
 
-**Cache size**, 3-bit model (`256G-IQ3_XXS`, 226.6 GB plus the same Engram file), 128 tokens after a 128-token warm-up, two runs each:
+**Cache rule**, five unrelated prompts in a row on one server (220 to 256 tokens each), greedy decoding, no speculative decoding:
+
+| Prompt | 3-bit, old rule | 3-bit, new rule | 1-bit, old rule | 1-bit, new rule |
+|---|---:|---:|---:|---:|
+| Code after a 1,613-token prompt | 8.39 / 8.29 | **9.18** | 15.26 / 15.22 | **15.69** |
+| Code from a short prompt | 7.61 / 7.52 | **9.25** | 15.08 / 15.05 | **16.03** |
+| Essay | 5.68 / 5.64 | **9.78** | 13.92 / 13.95 | **16.26** |
+| Meal planning | 7.24 / 7.24 | **10.03** | 15.36 / 15.33 | **16.59** |
+| Explanation | 7.86 / 7.83 | **10.36** | 15.57 / 15.46 | **16.78** |
+| All 1,172 tokens | 7.27 / 7.22 | **9.67** | 15.02 / 14.99 | **16.24** |
+
+Tok/s; 54 GiB cache for the 3-bit model, 45 GiB for the 1-bit model; old rule run twice (before and after), new rule once. The cache
+evicts the least-used expert, and the old setting halved its use counts only about every 1,090 tokens, so experts from the previous
+topic filled the cache. Plain LRU (`MACSEEK_POLICY=lru`) was equally good on the 3-bit model (9.74 tok/s, one run). Replaying the
+recorded requests without prefetch, reads fell from 0.78 to 0.33 GB per token (3-bit, second half); a perfect rule would need 0.14 GB.
+On one continuous topic the rules are level: 9.28 tok/s new against 9.35 old (3-bit, 54 GiB, 384 tokens, one run each, same `tok_hash`).
+
+**Cache size**, 3-bit model (`256G-IQ3_XXS`, 226.6 GB plus the same Engram file), old cache rule, 128 tokens after a 128-token warm-up,
+two runs each:
 
 | Expert cache | Speed | GPU per token | Waiting for the SSD |
 |---:|---:|---:|---:|

@@ -73,7 +73,7 @@ ExpertCacheOptions ExpertCacheOptions::from_env() {
   o.pf_cold = env_int("MACSEEK_PF_COLD", 1) != 0;
   o.lfu_sample = (int)env_int("MACSEEK_LFU_SAMPLE", o.lfu_sample);
   o.lfu_decay = env_f("MACSEEK_LFU_DECAY", o.lfu_decay);
-  o.lfu_period = (uint64_t)env_int("MACSEEK_LFU_PERIOD", 262144);
+  o.lfu_period = (uint64_t)env_int("MACSEEK_LFU_PERIOD", 8192);
   return o;
 }
 
