@@ -231,6 +231,9 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   p_->weights_resident = d.add_resident(w_->buffers());
   te_ = std::make_unique<TokenEmbd>(*g_, w_.get());
   if (o.verbose) fprintf(stderr, "macseek: weights %.2f GiB in %.0f ms (%.1f GB/s)\n", w_->bytes() / 1073741824.0, w_->load_ms(), w_->gbps());
+  if (o.verbose && w_->q8_tensors())
+    fprintf(stderr, "macseek: %d BF16 tensors re-encoded as Q8_0 in %.0f ms, %.2f GiB less resident (output is not bit-identical)\n",
+            w_->q8_tensors(), w_->q8_ms(), w_->q8_saved() / 1073741824.0);
 
   auto& P = *p_;
   P.L.resize(cfg_.n_layers);

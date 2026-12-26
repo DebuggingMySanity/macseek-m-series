@@ -37,6 +37,9 @@ struct WeightsOptions {
   bool prefault = false;              // env MACSEEK_WEIGHTS_PREFAULT=1: touch the arena before reading (if !mlock).
                                       // Measured worse (2.8 vs 6.7 GB/s): idle zero pages get compressed, then refaulted
   size_t max_buffer_bytes = 0;        // 0 = min(device maxBufferLength, 16 GiB)
+  bool dense_q8 = false;              // env MACSEEK_DENSE_Q8=1: BF16 attention projections, shared experts and output head
+                                      // are re-encoded as Q8_0 while reading; the BF16 bytes only pass through small
+                                      // per-thread buffers, so they never take resident memory. Not bit-identical.
   std::function<bool(const TensorInfo&)> filter;   // optional extra filter (tests load a subset)
   static WeightsOptions from_env();
 };
@@ -66,6 +69,9 @@ class Weights {
   uint64_t arena_bytes() const { return arena_size_; }
   double load_ms() const { return load_ms_; }            // total: mlock (if on) + read + wrap
   double lock_ms() const { return lock_ms_; }
+  double q8_ms() const { return q8_ms_; }                // dense_q8: read + convert time (part of load_ms)
+  int64_t q8_saved() const { return q8_saved_; }         // dense_q8: source bytes minus resident bytes
+  int q8_tensors() const { return q8_n_; }
   double gbps() const { return load_ms_ > 0 ? bytes_read_ / (load_ms_ * 1e6) : 0; }
   bool locked() const { return locked_; }
 
@@ -75,9 +81,14 @@ class Weights {
   std::vector<Buffer> bufs_;
   char* arena_ = nullptr;
   uint64_t arena_size_ = 0, bytes_ = 0, bytes_read_ = 0;
-  double load_ms_ = 0, lock_ms_ = 0;
+  double load_ms_ = 0, lock_ms_ = 0, q8_ms_ = 0;
+  int64_t q8_saved_ = 0; int q8_n_ = 0;
   bool locked_ = false;
 };
+
+// BF16 -> Q8_0 (32 weights / 34 bytes, scale = max|x| / 127 as fp16); n_el must be a multiple of 32.
+void bf16_to_q8_0(const uint16_t* src, uint8_t* dst, size_t n_el);
+bool dense_q8_candidate(const TensorInfo& t);   // which tensors MACSEEK_DENSE_Q8 converts
 
 // token_embd row reader. Resident mode: memcpy from Weights. Default: pread on demand through the page-cached fd
 // (a decode step reads 1 row of 4200 B, ~0.05-0.1 ms off the critical path if issued right after sampling; hot

@@ -1,6 +1,7 @@
 > **This is a fork of [arnavprabhu/MacSeek](https://github.com/arnavprabhu/MacSeek) for older M-series Macs.** On an M2 Max, a
 > smaller lookup table makes the 1-bit model 20 to 21% faster, and a cache rule that forgets old topics sooner adds 33 to 34% on the
-> 3-bit model and 8% on the 1-bit model over mixed prompts. Output is identical. It also adds support for the Cloudroom builds.
+> 3-bit model and 8% on the 1-bit model over mixed prompts. Output is identical. An optional Q8_0 mode (off by default, output not
+> identical) frees memory for a bigger cache: 9.5 to 12.2 tok/s on the 3-bit model. It also adds support for the Cloudroom builds.
 > Figures, settings and limits: **[docs/m-series.md](docs/m-series.md)**. Every number further down this page is upstream's, from an M5 Pro.
 
 <div align="center">

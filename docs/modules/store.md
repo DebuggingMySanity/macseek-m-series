@@ -40,6 +40,9 @@ ms::TokenEmbd te(g, &w); te.fetch(tokens, n, dst); // n x 4200 B Q6_K rows
   (~0.1 ms, cached fd: hot tokens stay in the *reclaimable* OS page cache); prefill batches rows in parallel. Making
   it resident would pin 518 MiB, i.e. ~70 expert slots (~1.3% of the arena), for a lookup that touches 0.0008% of it.
   `MACSEEK_EMBD_RESIDENT=1` switches it to resident (memcpy rows).
+- **`MACSEEK_DENSE_Q8=1` (off by default)** re-encodes BF16 attention projections, shared experts and the output head as Q8_0 while
+  reading (about 2 s, included in the load). Routers, indexer, compressor and `engram_kv` stay as they are. Output is not bit-identical;
+  figures in [docs/m-series.md](../m-series.md).
 - **The arena is wired (`mlock`) before the reads by default** (`MACSEEK_WEIGHTS_MLOCK=0` to disable; RLIMIT_MEMLOCK is
   unlimited here). Measured: without it, macOS compressed ~4.8 GB of the freshly DMA-filled weights within a second
   (rss 1.39 GiB vs footprint 6.18 GiB). That's a silent decompression tax on the first GPU passes, and it comes back

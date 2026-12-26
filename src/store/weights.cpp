@@ -4,9 +4,11 @@
 #include "core/timer.hpp"
 #include "store/io_pool.hpp"
 
+#include <arm_neon.h>
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -26,11 +28,45 @@ WeightsOptions WeightsOptions::from_env() {
   o.threads = (int)env_int("MACSEEK_WEIGHTS_THREADS", o.threads);
   o.mlock = env_int("MACSEEK_WEIGHTS_MLOCK", 1) != 0;
   o.prefault = env_int("MACSEEK_WEIGHTS_PREFAULT", 0) != 0;
+  o.dense_q8 = env_int("MACSEEK_DENSE_Q8", 0) != 0;
   return o;
 }
 
 bool Weights::is_streamed(const std::string& n) {
   return n.find("_exps.") != std::string::npos || n.rfind("per_layer_token_embd", 0) == 0;
+}
+
+bool dense_q8_candidate(const TensorInfo& t) {
+  if (t.type != GType::BF16 || t.ne[2] != 1 || t.ne[3] != 1 || t.ne[0] % 32) return false;
+  if (t.name == "output.weight") return true;
+  if (t.name.rfind("blk.", 0) != 0) return false;
+  const size_t dot = t.name.find('.', 4);
+  if (dot == std::string::npos) return false;
+  const std::string s = t.name.substr(dot + 1);   // exact names: indexer.*, routers and compressor stay as they are
+  for (const char* k : {"attn_q_a.weight", "attn_q_b.weight", "attn_kv.weight", "attn_output_a.weight", "attn_output_b.weight",
+                        "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+    if (s == k) return true;
+  return false;
+}
+
+void bf16_to_q8_0(const uint16_t* src, uint8_t* dst, size_t n_el) {
+  for (size_t b = 0; b < n_el / 32; b++, src += 32, dst += 34) {
+    float32x4_t x[8], m = vdupq_n_f32(0);
+    for (int i = 0; i < 4; i++) {
+      const uint16x8_t h = vld1q_u16(src + 8 * i);
+      x[2 * i] = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h), 16));
+      x[2 * i + 1] = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(h), 16));
+      m = vmaxq_f32(m, vmaxq_f32(vabsq_f32(x[2 * i]), vabsq_f32(x[2 * i + 1])));
+    }
+    const __fp16 dh = (__fp16)(vmaxvq_f32(m) / 127.f);
+    const float d = (float)dh, id = d > 0 ? 1.f / d : 0.f;   // divide by the stored scale: matters when it is an fp16 denormal
+    memcpy(dst, &dh, 2);
+    for (int i = 0; i < 4; i++) {
+      const int16x8_t q = vcombine_s16(vqmovn_s32(vcvtaq_s32_f32(vmulq_n_f32(x[2 * i], id))),
+                                       vqmovn_s32(vcvtaq_s32_f32(vmulq_n_f32(x[2 * i + 1], id))));
+      vst1_s8((int8_t*)dst + 2 + 8 * i, vqmovn_s16(q));
+    }
+  }
 }
 
 static void wait_request(const IoRequestPtr& r, std::mutex& mu, std::condition_variable& cv, bool& done) {
@@ -42,11 +78,12 @@ static void wait_request(const IoRequestPtr& r, std::mutex& mu, std::condition_v
 Weights::Weights(const Gguf& g, const WeightsOptions& o) {
   Timer timer;
   // 1. select + sort by (split, offset)
-  std::vector<const TensorInfo*> sel;
+  std::vector<const TensorInfo*> sel, q8src;   // q8src: re-encoded as Q8_0 while reading
   for (auto& t : g.tensors()) {
     if (is_streamed(t.name)) continue;
     if (!o.token_embd_resident && t.name == "token_embd.weight") continue;
     if (o.filter && !o.filter(t)) continue;
+    if (o.dense_q8 && dense_q8_candidate(t)) { q8src.push_back(&t); continue; }
     sel.push_back(&t);
   }
   std::sort(sel.begin(), sel.end(), [](auto a, auto b) { return a->split != b->split ? a->split < b->split : a->offset < b->offset; });
@@ -77,6 +114,17 @@ Weights::Weights(const Gguf& g, const WeightsOptions& o) {
     pos += span;
     buf_ranges.back().second = pos;
   }
+  struct Conv { uint64_t arena_off, nbytes; int buf; };
+  std::vector<Conv> conv;
+  for (auto* t : q8src) {   // one page-aligned range per converted tensor, after the plain runs
+    const uint64_t nb = t->nbytes / 64 * 34, span = rup(nb, kPage);
+    if (buf_ranges.empty() || pos + span - buf_ranges.back().first > maxbuf) buf_ranges.push_back({pos, pos});
+    conv.push_back({pos, nb, (int)buf_ranges.size() - 1});
+    pos += span;
+    buf_ranges.back().second = pos;
+    q8_saved_ += (int64_t)t->nbytes - (int64_t)nb;
+  }
+  q8_n_ = (int)q8src.size();
   arena_size_ = std::max<uint64_t>(pos, kPage);
   arena_ = (char*)mmap(nullptr, arena_size_, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
   if (arena_ == MAP_FAILED) { perror("weights mmap"); abort(); }
@@ -113,6 +161,34 @@ Weights::Weights(const Gguf& g, const WeightsOptions& o) {
   }
   if (req->errors) { fprintf(stderr, "weights: %d read errors\n", req->errors.load()); abort(); }
   bytes_read_ = req->bytes;
+  if (!q8src.empty()) {   // 4b. BF16 -> Q8_0: each thread reads up to 4 MiB of BF16 into its own buffer and converts from there
+    Timer tq;
+    struct Job { size_t t; uint64_t el; uint32_t n; };
+    std::vector<Job> jobs;
+    const uint64_t step = (4ull << 20) / 2;   // weights per job (a multiple of 32)
+    for (size_t i = 0; i < q8src.size(); i++)
+      for (uint64_t e = 0, N = q8src[i]->nbytes / 2; e < N; e += step) jobs.push_back({i, e, (uint32_t)std::min(step, N - e)});
+    std::atomic<size_t> next{0}; std::atomic<int> bad{0}; std::atomic<uint64_t> rd{0};
+    std::vector<std::thread> th;
+    for (int k = 0; k < std::max(1, o.threads); k++) th.emplace_back([&] {
+      const size_t cap = (4ull << 20) + 2 * kPage;
+      void* tmp = nullptr;
+      if (posix_memalign(&tmp, kPage, cap)) { bad++; return; }
+      for (size_t j; (j = next++) < jobs.size();) {
+        const Job& J = jobs[j]; const TensorInfo* t = q8src[J.t];
+        const int fd = o.nocache ? g.fd_nocache(t->split) : g.fd(t->split);
+        const uint64_t a = t->offset + J.el * 2, lo = rdown(a, kPage), hi = std::min(rup(a + J.n * 2ull, kPage), g.file_size(t->split));
+        if (pread_full(fd, tmp, hi - lo, lo) != (long long)(hi - lo)) { bad++; continue; }
+        rd += hi - lo;
+        bf16_to_q8_0((const uint16_t*)((char*)tmp + (a - lo)), (uint8_t*)arena_ + conv[J.t].arena_off + J.el / 32 * 34, J.n);
+      }
+      free(tmp);
+    });
+    for (auto& x : th) x.join();
+    if (bad) { fprintf(stderr, "weights: %d read errors while converting to Q8_0\n", bad.load()); abort(); }
+    bytes_read_ += rd;
+    q8_ms_ = tq.ms();
+  }
 
   // 5. wrap + views
   for (auto& br : buf_ranges) {
@@ -133,6 +209,17 @@ Weights::Weights(const Gguf& g, const WeightsOptions& o) {
       index_[w.name] = tensors_.size();
       tensors_.push_back(std::move(w));
     }
+  }
+  for (size_t i = 0; i < q8src.size(); i++) {
+    const TensorInfo* t = q8src[i];
+    WTensor w;
+    w.name = t->name; w.type = GType::Q8_0; w.n_dims = t->n_dims; w.nbytes = conv[i].nbytes; w.info = t; w.repacked = true;
+    for (int d = 0; d < 4; d++) w.ne[d] = t->ne[d];
+    w.buf = bufs_[conv[i].buf].sub(conv[i].arena_off - buf_ranges[conv[i].buf].first, w.nbytes);
+    w.host = arena_ + conv[i].arena_off;
+    bytes_ += w.nbytes;
+    index_[w.name] = tensors_.size();
+    tensors_.push_back(std::move(w));
   }
   load_ms_ = timer.ms();
 }
